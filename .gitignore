@@ -56,6 +56,8 @@ unit/test-key
 unit/test-pbkdf2
 unit/test-dhcp
 unit/test-dhcp6
+unit/test-icmp6
+unit/test-netconfig
 unit/test-dir-watch
 unit/test-ecc
 unit/test-ecdh

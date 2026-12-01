@@ -147,15 +147,36 @@ static unsigned int rtnl_id;
 static const unsigned int max_icmp6_routes = 100;
 static const unsigned int max_icmp6_dnses = 10;
 static const unsigned int max_icmp6_domains = 10;
+static const unsigned int max_slaac_addresses = 16;
 
-static void netconfig_update_cleanup(struct l_netconfig *nc)
+static bool netconfig_match_address_family(const void *a, const void *b)
+{
+	const struct l_rtnl_address *addr = a;
+
+	return addr->family == L_PTR_TO_UINT(b);
+}
+
+static bool netconfig_free_expired_address(void *data, void *user_data)
+{
+	struct l_rtnl_address *addr = data;
+	uint8_t family = L_PTR_TO_UINT(user_data);
+
+	if (family != AF_UNSPEC && addr->family != family)
+		return false;
+
+	l_rtnl_address_free(addr);
+	return true;
+}
+
+static void netconfig_update_cleanup(struct l_netconfig *nc, uint8_t family)
 {
 	l_queue_clear(nc->addresses.added, NULL);
 	l_queue_clear(nc->addresses.updated, NULL);
 	l_queue_clear(nc->addresses.removed,
 			(l_queue_destroy_func_t) l_rtnl_address_free);
-	l_queue_clear(nc->addresses.expired,
-			(l_queue_destroy_func_t) l_rtnl_address_free);
+	/* A getter may have discovered expiry in the other address family. */
+	l_queue_foreach_remove(nc->addresses.expired,
+			netconfig_free_expired_address, L_UINT_TO_PTR(family));
 	l_queue_clear(nc->routes.added, NULL);
 	l_queue_clear(nc->routes.updated, NULL);
 	l_queue_clear(nc->routes.removed,
@@ -175,7 +196,11 @@ static void netconfig_emit_event(struct l_netconfig *nc, uint8_t family,
 	if (L_IN_SET(event, L_NETCONFIG_EVENT_UPDATE,
 			L_NETCONFIG_EVENT_CONFIGURE,
 			L_NETCONFIG_EVENT_UNCONFIGURE))
-		netconfig_update_cleanup(nc);
+		netconfig_update_cleanup(nc, family);
+	else if (event == L_NETCONFIG_EVENT_FAILED)
+		l_queue_foreach_remove(nc->addresses.expired,
+				netconfig_free_expired_address,
+				L_UINT_TO_PTR(family));
 }
 
 static void netconfig_addr_wait_unregister(struct l_netconfig *nc,
@@ -230,14 +255,16 @@ static void netconfig_signal_expired(struct l_idle *idle, void *user_data)
 	l_idle_remove(l_steal_ptr(nc->signal_expired_work));
 
 	/*
-	 * If the idle work was scheduled from within l_netconfig_get_routes
-	 * or netconfig_icmp6_event_handler, the user is likely to have
+	 * If the idle work was scheduled from within a getter or
+	 * netconfig_icmp6_event_handler, the user is likely to have
 	 * already received an event and had a chance to process the expired
-	 * routes list.  In that case there's no need to emit a new event,
-	 * and the list will have been emptied in netconfig_update_cleanup()
-	 * anyway.
+	 * addresses and routes.  In that case there's no need to emit a new
+	 * event, and netconfig_update_cleanup() will have emptied the lists.
 	 */
-	if (!l_queue_isempty(nc->routes.expired))
+	if (!l_queue_isempty(nc->routes.expired) ||
+			l_queue_find(nc->addresses.expired,
+					netconfig_match_address_family,
+					L_UINT_TO_PTR(AF_INET6)))
 		netconfig_emit_event(nc, AF_INET6, L_NETCONFIG_EVENT_UPDATE);
 }
 
@@ -634,6 +661,14 @@ static void netconfig_dhcp6_event_handler(struct l_dhcp6_client *client,
 
 	switch (event) {
 	case L_DHCP6_CLIENT_EVENT_LEASE_OBTAINED:
+		/* A Router Advertisement may have already supplied DNS. */
+		if (nc->v6_configured && nc->v6_auto_method ==
+					NETCONFIG_V6_METHOD_SLAAC_DHCP) {
+			netconfig_emit_event(nc, AF_INET6,
+						L_NETCONFIG_EVENT_UPDATE);
+			break;
+		}
+
 		if (L_WARN_ON(nc->v6_configured))
 			break;
 
@@ -733,30 +768,16 @@ static bool netconfig_check_start_dhcp6(struct l_netconfig *nc)
 	return l_dhcp6_client_start(nc->dhcp6_client);
 }
 
-static void netconfig_ra_timeout_cb(struct l_timeout *timeout, void *user_data)
-{
-	struct l_netconfig *nc = user_data;
-
-	/* No Router Advertisements received, assume no DHCPv6 or SLAAC */
-	netconfig_failed(nc, AF_INET6);
-}
-
 static void netconfig_add_slaac_address(struct l_netconfig *nc,
-					const struct l_icmp6_router *r)
+				const struct l_icmp6_router *r,
+				const struct autoconf_prefix_info *prefix)
 {
-	unsigned int i;
-	const struct autoconf_prefix_info *longest = &r->ac_prefixes[0];
+	struct l_rtnl_address *address;
 	uint8_t addr[16];
 	char addr_str[INET6_ADDRSTRLEN];
 	uint32_t p, v;
 
-	/* Find the autoconfiguration prefix that offers the longest lifetime */
-	for (i = 1; i < r->n_ac_prefixes; i++)
-		if (r->ac_prefixes[i].preferred_lifetime >
-				longest->preferred_lifetime)
-			longest = &r->ac_prefixes[i];
-
-	memcpy(addr, longest->prefix, 8);
+	memcpy(addr, prefix->prefix, 8);
 	/* EUI-64-based Interface Identifier (RFC2464 Section 4) */
 	addr[ 8] = nc->mac[0] ^ 0x02;
 	addr[ 9] = nc->mac[1];
@@ -767,73 +788,96 @@ static void netconfig_add_slaac_address(struct l_netconfig *nc,
 	addr[14] = nc->mac[4];
 	addr[15] = nc->mac[5];
 	inet_ntop(AF_INET6, addr, addr_str, sizeof(addr_str));
-	p = longest->preferred_lifetime;
-	v = longest->valid_lifetime;
+	p = prefix->preferred_lifetime;
+	v = prefix->valid_lifetime;
 
-	nc->v6_address = l_rtnl_address_new(addr_str, 128);
-	l_rtnl_address_set_noprefixroute(nc->v6_address, true);
+	address = l_rtnl_address_new(addr_str, 128);
+	l_rtnl_address_set_noprefixroute(address, true);
 
 	if (p != 0xffffffff || v != 0xffffffff) {
-		l_rtnl_address_set_lifetimes(nc->v6_address,
+		l_rtnl_address_set_lifetimes(address,
 					p != 0xffffffff ? p : 0,
 					v != 0xffffffff ? v : 0);
-		l_rtnl_address_set_expiry(nc->v6_address,
+		l_rtnl_address_set_expiry(address,
 					p != 0xffffffff ?
 					r->start_time + p * L_USEC_PER_SEC : 0,
 					v != 0xffffffff ?
 					r->start_time + v * L_USEC_PER_SEC : 0);
 	}
 
-	l_queue_push_tail(nc->addresses.current, nc->v6_address);
-	l_queue_push_tail(nc->addresses.added, nc->v6_address);
-
-	if (nc->v6_auto_method == NETCONFIG_V6_METHOD_SLAAC ||
-			nc->slaac_dnses) {
-		nc->v6_configured = true;
-		netconfig_emit_event(nc, AF_INET6, L_NETCONFIG_EVENT_CONFIGURE);
-	} else
-		netconfig_emit_event(nc, AF_INET6, L_NETCONFIG_EVENT_UPDATE);
+	l_queue_push_tail(nc->addresses.current, address);
+	l_queue_push_tail(nc->addresses.added, address);
 
 	/* TODO: set a renew timeout */
 }
 
-static void netconfig_set_slaac_address_lifetimes(struct l_netconfig *nc,
+static bool netconfig_match_slaac_prefix(const void *a, const void *b)
+{
+	const struct l_rtnl_address *addr = a;
+
+	return addr->family == AF_INET6 && !memcmp(&addr->in6_addr, b, 8);
+}
+
+static void netconfig_process_slaac_prefixes(struct l_netconfig *nc,
 						const struct l_icmp6_router *r)
 {
-	const uint8_t *addr = l_rtnl_address_get_in_addr(nc->v6_address);
-	bool updated = false;
-	uint64_t p_expiry;
-	uint64_t v_expiry;
-	uint32_t remaining = 0xffffffff;
-	unsigned int i;
+	const struct l_queue_entry *entry;
+	unsigned int i, n_addresses = 0;
 
-	if (L_WARN_ON(!addr))
-		return;
+	for (entry = l_queue_get_entries(nc->addresses.current); entry;
+			entry = entry->next) {
+		const struct l_rtnl_address *addr = entry->data;
 
-	l_rtnl_address_get_expiry(nc->v6_address, &p_expiry, &v_expiry);
-
-	if (v_expiry)
-		remaining = (v_expiry - r->start_time) / L_USEC_PER_SEC;
+		if (addr->family == AF_INET6)
+			n_addresses++;
+	}
 
 	for (i = 0; i < r->n_ac_prefixes; i++) {
 		const struct autoconf_prefix_info *prefix = &r->ac_prefixes[i];
+		struct l_rtnl_address *addr = l_queue_find(
+					nc->addresses.current,
+					netconfig_match_slaac_prefix,
+					prefix->prefix);
 		uint32_t p = prefix->preferred_lifetime;
 		uint32_t v = prefix->valid_lifetime;
+		uint64_t p_expiry, v_expiry;
+		uint64_t new_expiry = v != 0xffffffff ?
+					r->start_time + v * L_USEC_PER_SEC : 0;
 
-		if (memcmp(prefix->prefix, addr, 8))
+		if (!addr) {
+			if (n_addresses >= max_slaac_addresses ||
+				(new_expiry && new_expiry <= l_time_now()))
+				continue;
+
+			netconfig_add_slaac_address(nc, r, prefix);
+			n_addresses++;
 			continue;
+		}
+
+		l_rtnl_address_get_expiry(addr, &p_expiry, &v_expiry);
 
 		/* RFC4862 Section 5.5.3 e) */
-		if (v < 120 * 60 && v < remaining)
-			v = 120 * 60; /* 2 hours */
+		if (v <= 120 * 60 && (!v_expiry || new_expiry < v_expiry)) {
+			uint64_t min_expiry = r->start_time +
+						120 * 60 * L_USEC_PER_SEC;
 
-		l_rtnl_address_set_lifetimes(nc->v6_address,
+			if (!v_expiry || v_expiry > min_expiry)
+				v_expiry = min_expiry;
+
+			v = (v_expiry - r->start_time) / L_USEC_PER_SEC;
+		} else
+			v_expiry = new_expiry;
+
+		l_rtnl_address_set_lifetimes(addr,
 						p != 0xffffffff ? p : 0,
 						v != 0xffffffff ? v : 0);
 		p_expiry = p != 0xffffffff ? r->start_time + p * L_USEC_PER_SEC : 0;
-		v_expiry = v != 0xffffffff ? r->start_time + v * L_USEC_PER_SEC : 0;
-		l_rtnl_address_set_expiry(nc->v6_address, p_expiry, v_expiry);
-		updated = true;
+		l_rtnl_address_set_expiry(addr, p_expiry, v_expiry);
+
+		if (!l_queue_find(nc->addresses.added, netconfig_match, addr) &&
+				!l_queue_find(nc->addresses.updated,
+							netconfig_match, addr))
+			l_queue_push_tail(nc->addresses.updated, addr);
 
 		/*
 		 * TODO: modify the renew timeout.
@@ -844,10 +888,6 @@ static void netconfig_set_slaac_address_lifetimes(struct l_netconfig *nc,
 		 * with constant lifetime values.
 		 */
 	}
-
-	if (updated && !l_queue_find(nc->addresses.added, netconfig_match,
-					nc->v6_address))
-		l_queue_push_tail(nc->addresses.updated, nc->v6_address);
 }
 
 static bool netconfig_process_slaac_dns_info(struct l_netconfig *nc,
@@ -933,6 +973,46 @@ static bool netconfig_process_slaac_dns_info(struct l_netconfig *nc,
 }
 
 static uint64_t now;
+
+static bool netconfig_check_address_expired(void *data, void *user_data)
+{
+	struct l_netconfig *nc = user_data;
+	struct l_rtnl_address *addr = data;
+
+	if (addr->family != AF_INET6 || addr == nc->v6_address ||
+			!addr->valid_expiry_time ||
+			now < addr->valid_expiry_time)
+		return false;
+
+	l_queue_remove(nc->addresses.updated, addr);
+
+	/* The kernel expires addresses, so no RTM_DELADDR is needed. */
+	if (!l_queue_remove(nc->addresses.added, addr))
+		l_queue_push_tail(nc->addresses.expired, addr);
+	else
+		l_rtnl_address_free(addr);
+
+	return true;
+}
+
+static void netconfig_expire_slaac_addresses(struct l_netconfig *nc)
+{
+	if (!L_IN_SET(nc->v6_auto_method, NETCONFIG_V6_METHOD_SLAAC,
+					NETCONFIG_V6_METHOD_SLAAC_DHCP))
+		return;
+
+	now = l_time_now();
+
+	if (l_queue_foreach_remove(nc->addresses.current,
+					netconfig_check_address_expired, nc) &&
+			l_queue_find(nc->addresses.expired,
+					netconfig_match_address_family,
+					L_UINT_TO_PTR(AF_INET6)) &&
+			!nc->signal_expired_work)
+		nc->signal_expired_work = l_idle_create(
+						netconfig_signal_expired,
+						nc, NULL);
+}
 
 static bool netconfig_check_route_expired(void *data, void *user_data)
 {
@@ -1141,6 +1221,32 @@ static void netconfig_remove_icmp6_route(struct l_netconfig *nc,
 		l_queue_push_tail(nc->routes.removed, rd->route);
 }
 
+static void netconfig_ra_timeout_cb(struct l_timeout *timeout, void *user_data)
+{
+	struct l_netconfig *nc = user_data;
+	struct netconfig_route_data *rd;
+
+	/* Withdraw routes reported while waiting for address configuration. */
+	while ((rd = l_queue_peek_head(nc->icmp_route_data))) {
+		bool added = l_queue_find(nc->routes.added,
+						netconfig_match, rd->route);
+
+		netconfig_remove_icmp6_route(nc, rd);
+
+		if (added)
+			l_rtnl_route_free(rd->route);
+
+		l_free(rd);
+	}
+
+	if (!l_queue_isempty(nc->routes.removed))
+		netconfig_emit_event(nc, AF_INET6,
+						L_NETCONFIG_EVENT_UNCONFIGURE);
+
+	/* No Router Advertisement offered DHCPv6 or SLAAC. */
+	netconfig_failed(nc, AF_INET6);
+}
+
 static void netconfig_icmp6_event_handler(struct l_icmp6_client *client,
 						enum l_icmp6_client_event event,
 						void *event_data,
@@ -1157,10 +1263,11 @@ static void netconfig_icmp6_event_handler(struct l_icmp6_client *client,
 
 	r = event_data;
 
-	if (nc->ra_timeout)
+	if (nc->ra_timeout && (r->managed || r->n_ac_prefixes))
 		l_timeout_remove(l_steal_ptr(nc->ra_timeout));
 
 	netconfig_expire_routes(nc);
+	netconfig_expire_slaac_addresses(nc);
 
 	if (nc->v6_gateway_override)
 		goto process_nondefault_routes;
@@ -1232,12 +1339,7 @@ process_nondefault_routes:
 
 	/*
 	 * For lack of a better policy, select between DHCPv6 and SLAAC based
-	 * on the first RA received.  Prefer DHCPv6.
-	 *
-	 * Just like we currently only request one address in l_dhcp6_client,
-	 * we only set up one address using SLAAC regardless of how many
-	 * prefixes are available.  Generate the address in the prefix that
-	 * offers the longest preferred_lifetime.
+	 * on the first RA that offers address configuration.  Prefer DHCPv6.
 	 */
 	if (nc->v6_auto_method == NETCONFIG_V6_METHOD_UNSET &&
 			l_icmp6_router_get_managed(r)) {
@@ -1264,41 +1366,26 @@ process_nondefault_routes:
 			netconfig_check_start_dhcp6(nc);
 		} else
 			nc->v6_auto_method = NETCONFIG_V6_METHOD_SLAAC;
-
-		/*
-		 * The DAD for the link-local address may be still running
-		 * but again we can generate the global address already and
-		 * commit it to start in-kernel DAD for it.
-		 *
-		 * The global address alone should work for most uses.  On
-		 * the other hand since both the link-local address and the
-		 * global address are based on the same MAC, there's some
-		 * correlation between one failing DAD and the other
-		 * failing DAD due to another host using the same address.
-		 * As RFC4862 Section 5.4 notes we can't rely on that to
-		 * skip DAD for one of the addresses.
-		 */
-
-		netconfig_add_slaac_address(nc, r);
-		return;
 	}
 
-	/* Neither method seems available, fail */
-	if (nc->v6_auto_method == NETCONFIG_V6_METHOD_UNSET) {
-		netconfig_failed(nc, AF_INET6);
-		return;
-	}
-
-	/* DHCP already started or waiting for the LL address, nothing to do */
-	if (nc->v6_auto_method == NETCONFIG_V6_METHOD_DHCP)
+	/* Keep waiting if this router only advertises routes. */
+	if (!L_IN_SET(nc->v6_auto_method, NETCONFIG_V6_METHOD_SLAAC,
+					NETCONFIG_V6_METHOD_SLAAC_DHCP))
 		goto emit_event;
 
 	/*
-	 * Otherwise we already have a SLAAC address, just check if any of the
-	 * auto-configuration prefixes in this RA covers our existing address
-	 * and allows us to extend its lifetime.
+	 * Add an address for each SLAAC prefix, even if link-local DAD is
+	 * still running.  The kernel performs DAD for each address.
 	 */
-	netconfig_set_slaac_address_lifetimes(nc, r);
+	netconfig_process_slaac_prefixes(nc, r);
+
+	if (!nc->v6_configured && !l_queue_isempty(nc->addresses.added) &&
+			(nc->v6_auto_method == NETCONFIG_V6_METHOD_SLAAC ||
+			 nc->slaac_dnses)) {
+		nc->v6_configured = true;
+		netconfig_emit_event(nc, AF_INET6, L_NETCONFIG_EVENT_CONFIGURE);
+		return;
+	}
 
 emit_event:
 	/*
@@ -1311,7 +1398,11 @@ emit_event:
 			!l_queue_isempty(nc->routes.updated) ||
 			!l_queue_isempty(nc->routes.removed) ||
 			!l_queue_isempty(nc->routes.expired) ||
+			!l_queue_isempty(nc->addresses.added) ||
 			!l_queue_isempty(nc->addresses.updated) ||
+			l_queue_find(nc->addresses.expired,
+					netconfig_match_address_family,
+					L_UINT_TO_PTR(AF_INET6)) ||
 			dns_updated)
 		netconfig_emit_event(nc, AF_INET6, L_NETCONFIG_EVENT_UPDATE);
 }
@@ -1353,6 +1444,7 @@ LIB_EXPORT struct l_netconfig *l_netconfig_new(uint32_t ifindex)
 	nc->addresses.added = l_queue_new();
 	nc->addresses.updated = l_queue_new();
 	nc->addresses.removed = l_queue_new();
+	nc->addresses.expired = l_queue_new();
 	nc->routes.current = l_queue_new();
 	nc->routes.added = l_queue_new();
 	nc->routes.updated = l_queue_new();
@@ -1405,6 +1497,7 @@ LIB_EXPORT void l_netconfig_destroy(struct l_netconfig *netconfig)
 	l_queue_destroy(netconfig->addresses.added, NULL);
 	l_queue_destroy(netconfig->addresses.updated, NULL);
 	l_queue_destroy(netconfig->addresses.removed, NULL);
+	l_queue_destroy(netconfig->addresses.expired, NULL);
 	l_queue_destroy(netconfig->routes.current, NULL);
 	l_queue_destroy(netconfig->routes.added, NULL);
 	l_queue_destroy(netconfig->routes.updated, NULL);
@@ -2141,7 +2234,7 @@ LIB_EXPORT void l_netconfig_stop(struct l_netconfig *netconfig)
 
 	netconfig_addr_wait_unregister(netconfig, false);
 
-	netconfig_update_cleanup(netconfig);
+	netconfig_update_cleanup(netconfig, AF_UNSPEC);
 	l_queue_clear(netconfig->addresses.current,
 			(l_queue_destroy_func_t) l_rtnl_address_free);
 	l_queue_clear(netconfig->routes.current,
@@ -2197,10 +2290,10 @@ LIB_EXPORT void l_netconfig_unconfigure(struct l_netconfig *netconfig)
 					L_NETCONFIG_EVENT_UNCONFIGURE);
 	}
 
-	if (netconfig->v6_address) {
+	if (netconfig->v6_address)
 		netconfig_remove_dhcp6_address(netconfig, false);
-		netconfig->v6_configured = false;
-	}
+
+	netconfig->v6_configured = false;
 
 	/* Bulk remove any other routes or addresses */
 	for (entry = l_queue_get_entries(netconfig->addresses.current); entry;
@@ -2313,6 +2406,8 @@ LIB_EXPORT const struct l_queue_entry *l_netconfig_get_addresses(
 					const struct l_queue_entry **out_removed,
 					const struct l_queue_entry **out_expired)
 {
+	netconfig_expire_slaac_addresses(netconfig);
+
 	if (out_added)
 		*out_added = l_queue_get_entries(netconfig->addresses.added);
 

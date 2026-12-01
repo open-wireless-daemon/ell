@@ -460,6 +460,13 @@ static int icmp6_client_handle_message(struct l_icmp6_client *client,
 	if (!client->io)
 		return -ECANCELED;
 
+	/* RFC7559 Section 2.1: use the lifetime after any ::/0 RIO override. */
+	if (r->lifetime) {
+		client->retransmit_time = 0;
+		l_timeout_remove(client->timeout_send);
+		client->timeout_send = NULL;
+	}
+
 	if (!client->ra) {
 		client->ra = r;
 		icmp6_client_setup_routes(client);
@@ -505,14 +512,7 @@ static bool icmp6_client_read_handler(struct l_io *io, void *userdata)
 		goto done;
 	}
 
-	r = icmp6_client_handle_message(client, ra, l, &src, timestamp);
-	if (r < 0)
-		goto done;
-
-	/* Stop solicitations */
-	client->retransmit_time = 0;
-	l_timeout_remove(client->timeout_send);
-	client->timeout_send = NULL;
+	icmp6_client_handle_message(client, ra, l, &src, timestamp);
 
 done:
 	l_free(ra);

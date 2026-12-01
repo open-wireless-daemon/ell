@@ -202,6 +202,8 @@ unit_tests = unit/test-unit \
 			unit/test-pbkdf2 \
 			unit/test-dhcp \
 			unit/test-dhcp6 \
+			unit/test-icmp6 \
+			unit/test-netconfig \
 			unit/test-dir-watch \
 			unit/test-ecc \
 			unit/test-ecdh \
@@ -344,6 +346,24 @@ unit_test_uuid_LDADD = ell/libell-private.la
 unit_test_dhcp_LDADD = ell/libell-private.la
 
 unit_test_dhcp6_LDADD = ell/libell-private.la
+
+unit_test_icmp6_LDADD = ell/libell-private.la
+unit_test_icmp6_LDFLAGS = -Wl,-wrap,socket -Wl,-wrap,bind \
+				-Wl,-wrap,setsockopt -Wl,-wrap,sendmsg \
+				-Wl,-wrap,l_timeout_create_ms \
+				-Wl,-wrap,l_timeout_remove
+
+unit_test_netconfig_LDADD = ell/libell-private.la
+unit_test_netconfig_LDFLAGS = -Wl,-wrap,l_icmp6_client_add_event_handler \
+				-Wl,-wrap,l_dhcp_client_set_event_handler \
+				-Wl,-wrap,l_dhcp_client_get_lease \
+				-Wl,-wrap,l_dhcp_client_start \
+				-Wl,-wrap,l_dhcp6_client_set_event_handler \
+				-Wl,-wrap,l_net_get_mac_address \
+				-Wl,-wrap,l_icmp6_client_start \
+				-Wl,-wrap,l_timeout_create \
+				-Wl,-wrap,l_timeout_remove \
+				-Wl,-wrap,l_time_now
 
 unit_test_dir_watch_LDADD = ell/libell-private.la
 
