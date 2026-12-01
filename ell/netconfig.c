@@ -69,6 +69,9 @@ struct l_netconfig {
 	bool optimistic_dad_enabled;
 
 	bool started;
+	uint64_t event_time;
+	unsigned int expired_cleanup_families;
+	struct netconfig_removed *removed_cleanup;
 	struct l_idle *do_static_work;
 	bool v4_configured;
 	struct l_dhcp_client *dhcp_client;
@@ -131,9 +134,13 @@ struct l_netconfig {
 
 struct netconfig_route_data {
 	struct l_rtnl_route *route;
-	uint64_t last_ra_time;
 	uint64_t kernel_expiry;
-	uint64_t max_ra_interval;
+};
+
+struct netconfig_removed {
+	struct l_queue *addresses;
+	struct l_queue *routes;
+	struct netconfig_removed *next;
 };
 
 union netconfig_addr {
@@ -159,48 +166,129 @@ static bool netconfig_match_address_family(const void *a, const void *b)
 static bool netconfig_free_expired_address(void *data, void *user_data)
 {
 	struct l_rtnl_address *addr = data;
-	uint8_t family = L_PTR_TO_UINT(user_data);
+	unsigned int families = L_PTR_TO_UINT(user_data);
 
-	if (family != AF_UNSPEC && addr->family != family)
+	if (!(families & (1U << addr->family)))
 		return false;
 
 	l_rtnl_address_free(addr);
 	return true;
 }
 
+static bool netconfig_match_route_family(const void *a, const void *b)
+{
+	const struct l_rtnl_route *rt = a;
+
+	return rt->family == L_PTR_TO_UINT(b);
+}
+
+static bool netconfig_free_expired_route(void *data, void *user_data)
+{
+	struct l_rtnl_route *rt = data;
+	unsigned int families = L_PTR_TO_UINT(user_data);
+
+	if (!(families & (1U << rt->family)))
+		return false;
+
+	l_rtnl_route_free(rt);
+	return true;
+}
+
+static void netconfig_expired_cleanup(struct l_netconfig *nc, uint8_t family)
+{
+	unsigned int families;
+
+	nc->expired_cleanup_families |= family == AF_UNSPEC ?
+			(1U << AF_INET) | (1U << AF_INET6) : 1U << family;
+
+	/* Nested events must leave the enclosing callback's entries valid. */
+	if (nc->event_time)
+		return;
+
+	families = nc->expired_cleanup_families;
+	nc->expired_cleanup_families = 0;
+
+	/* A getter may have discovered expiry in the other address family. */
+	l_queue_foreach_remove(nc->addresses.expired,
+				netconfig_free_expired_address,
+				L_UINT_TO_PTR(families));
+	l_queue_foreach_remove(nc->routes.expired,
+			netconfig_free_expired_route, L_UINT_TO_PTR(families));
+}
+
+static void netconfig_defer_removed(struct l_netconfig *nc)
+{
+	struct netconfig_removed *removed;
+
+	if (l_queue_isempty(nc->addresses.removed) &&
+			l_queue_isempty(nc->routes.removed))
+		return;
+
+	/* Retain borrowed entries without reporting them in another event. */
+	removed = l_new(struct netconfig_removed, 1);
+	removed->addresses = nc->addresses.removed;
+	removed->routes = nc->routes.removed;
+	removed->next = nc->removed_cleanup;
+	nc->removed_cleanup = removed;
+	nc->addresses.removed = l_queue_new();
+	nc->routes.removed = l_queue_new();
+}
+
 static void netconfig_update_cleanup(struct l_netconfig *nc, uint8_t family)
 {
+	struct netconfig_removed *removed;
+
+	netconfig_expired_cleanup(nc, family);
+	if (nc->event_time) {
+		netconfig_defer_removed(nc);
+		return;
+	}
+
 	l_queue_clear(nc->addresses.added, NULL);
 	l_queue_clear(nc->addresses.updated, NULL);
 	l_queue_clear(nc->addresses.removed,
 			(l_queue_destroy_func_t) l_rtnl_address_free);
-	/* A getter may have discovered expiry in the other address family. */
-	l_queue_foreach_remove(nc->addresses.expired,
-			netconfig_free_expired_address, L_UINT_TO_PTR(family));
 	l_queue_clear(nc->routes.added, NULL);
 	l_queue_clear(nc->routes.updated, NULL);
 	l_queue_clear(nc->routes.removed,
 			(l_queue_destroy_func_t) l_rtnl_route_free);
-	l_queue_clear(nc->routes.expired,
-			(l_queue_destroy_func_t) l_rtnl_route_free);
+
+	while ((removed = nc->removed_cleanup)) {
+		void *entry;
+
+		nc->removed_cleanup = removed->next;
+		while ((entry = l_queue_pop_head(removed->addresses)))
+			l_rtnl_address_free(entry);
+
+		while ((entry = l_queue_pop_head(removed->routes)))
+			l_rtnl_route_free(entry);
+
+		l_queue_destroy(removed->addresses, NULL);
+		l_queue_destroy(removed->routes, NULL);
+		l_free(removed);
+	}
 }
 
 static void netconfig_emit_event(struct l_netconfig *nc, uint8_t family,
 					enum l_netconfig_event event)
 {
+	uint64_t prev_event_time = nc->event_time;
+
 	if (!nc->handler.callback)
 		return;
 
+	/* Keep borrowed address and route lists stable during the callback. */
+	if (!nc->event_time)
+		nc->event_time = l_time_now();
+
 	nc->handler.callback(nc, family, event, nc->handler.user_data);
+	nc->event_time = prev_event_time;
 
 	if (L_IN_SET(event, L_NETCONFIG_EVENT_UPDATE,
 			L_NETCONFIG_EVENT_CONFIGURE,
-			L_NETCONFIG_EVENT_UNCONFIGURE))
+			L_NETCONFIG_EVENT_UNCONFIGURE,
+			L_NETCONFIG_EVENT_FAILED))
 		netconfig_update_cleanup(nc, family);
-	else if (event == L_NETCONFIG_EVENT_FAILED)
-		l_queue_foreach_remove(nc->addresses.expired,
-				netconfig_free_expired_address,
-				L_UINT_TO_PTR(family));
 }
 
 static void netconfig_addr_wait_unregister(struct l_netconfig *nc,
@@ -261,7 +349,8 @@ static void netconfig_signal_expired(struct l_idle *idle, void *user_data)
 	 * addresses and routes.  In that case there's no need to emit a new
 	 * event, and netconfig_update_cleanup() will have emptied the lists.
 	 */
-	if (!l_queue_isempty(nc->routes.expired) ||
+	if (l_queue_find(nc->routes.expired, netconfig_match_route_family,
+						L_UINT_TO_PTR(AF_INET6)) ||
 			l_queue_find(nc->addresses.expired,
 					netconfig_match_address_family,
 					L_UINT_TO_PTR(AF_INET6)))
@@ -450,8 +539,8 @@ static void netconfig_set_dhcp_lifetimes(struct l_netconfig *nc, bool updated)
 static void netconfig_remove_v4_address_routes(struct l_netconfig *nc,
 						bool expired)
 {
-	struct l_queue *routes =
-		expired ? nc->routes.expired : nc->routes.removed;
+	/* The kernel does not expire IPv4 routes with the lease. */
+	struct l_queue *routes = nc->routes.removed;
 
 	l_queue_remove(nc->addresses.current, nc->v4_address);
 	l_queue_remove(nc->addresses.updated, nc->v4_address);
@@ -460,6 +549,8 @@ static void netconfig_remove_v4_address_routes(struct l_netconfig *nc,
 		l_queue_push_tail(
 			expired ? nc->addresses.expired : nc->addresses.removed,
 			nc->v4_address);
+	else
+		l_rtnl_address_free(nc->v4_address);
 
 	nc->v4_address = NULL;
 
@@ -468,6 +559,8 @@ static void netconfig_remove_v4_address_routes(struct l_netconfig *nc,
 
 	if (!l_queue_remove(nc->routes.added, nc->v4_subnet_route))
 		l_queue_push_tail(routes, nc->v4_subnet_route);
+	else
+		l_rtnl_route_free(nc->v4_subnet_route);
 
 	nc->v4_subnet_route = NULL;
 
@@ -477,6 +570,8 @@ static void netconfig_remove_v4_address_routes(struct l_netconfig *nc,
 
 		if (!l_queue_remove(nc->routes.added, nc->v4_default_route))
 			l_queue_push_tail(routes, nc->v4_default_route);
+		else
+			l_rtnl_route_free(nc->v4_default_route);
 
 		nc->v4_default_route = NULL;
 	}
@@ -649,6 +744,8 @@ static void netconfig_remove_dhcp6_address(struct l_netconfig *nc, bool expired)
 		l_queue_push_tail(
 			expired ? nc->addresses.expired : nc->addresses.removed,
 			nc->v6_address);
+	else
+		l_rtnl_address_free(nc->v6_address);
 
 	nc->v6_address = NULL;
 }
@@ -879,14 +976,7 @@ static void netconfig_process_slaac_prefixes(struct l_netconfig *nc,
 							netconfig_match, addr))
 			l_queue_push_tail(nc->addresses.updated, addr);
 
-		/*
-		 * TODO: modify the renew timeout.
-		 *
-		 * Also we probably want to apply a mechanism similar to that
-		 * in netconfig_check_route_need_update() to avoid generating
-		 * and UPDATED event for every RA that covers this prefix
-		 * with constant lifetime values.
-		 */
+		/* TODO: modify the renew timeout. */
 	}
 }
 
@@ -1001,7 +1091,7 @@ static void netconfig_expire_slaac_addresses(struct l_netconfig *nc)
 					NETCONFIG_V6_METHOD_SLAAC_DHCP))
 		return;
 
-	now = l_time_now();
+	now = nc->event_time ? nc->event_time : l_time_now();
 
 	if (l_queue_foreach_remove(nc->addresses.current,
 					netconfig_check_address_expired, nc) &&
@@ -1033,22 +1123,27 @@ static bool netconfig_check_route_expired(void *data, void *user_data)
 	 * If for some reason the route is still on the added list, drop it
 	 * from there and there's nothing to notify the user of.
 	 */
-	if (!l_queue_remove(nc->routes.added, rd->route))
-		l_queue_push_tail(nc->routes.expired, rd->route);
-
 	l_queue_remove(nc->routes.current, rd->route);
 	l_queue_remove(nc->routes.updated, rd->route);
-	l_queue_remove(nc->routes.removed, rd->route);
+
+	if (!l_queue_remove(nc->routes.added, rd->route))
+		l_queue_push_tail(nc->routes.expired, rd->route);
+	else
+		l_rtnl_route_free(rd->route);
+
+	l_free(rd);
 	return true;
 }
 
 static void netconfig_expire_routes(struct l_netconfig *nc)
 {
-	now = l_time_now();
+	now = nc->event_time ? nc->event_time : l_time_now();
 
 	if (l_queue_foreach_remove(nc->icmp_route_data,
 					netconfig_check_route_expired, nc) &&
-			!l_queue_isempty(nc->routes.expired) &&
+			l_queue_find(nc->routes.expired,
+					netconfig_match_route_family,
+					L_UINT_TO_PTR(AF_INET6)) &&
 			!nc->signal_expired_work)
 		nc->signal_expired_work = l_idle_create(
 						netconfig_signal_expired,
@@ -1117,32 +1212,6 @@ static struct netconfig_route_data *netconfig_add_icmp6_route(
 	return rd;
 }
 
-static bool netconfig_check_route_need_update(
-					const struct netconfig_route_data *rd,
-					const struct l_icmp6_router *ra,
-					uint64_t new_expiry,
-					uint64_t old_expiry)
-{
-	/*
-	 * Decide whether the route is close enough to its expiry time that,
-	 * based on the expected Router Advertisement frequency, we should
-	 * notify the user and have them update the route's lifetime in the
-	 * kernel.  This is an optimization to avoid triggering a syscall and
-	 * potentially multiple context-switches in case we expect to have
-	 * many more opportunities to update the lifetime before we even get
-	 * close to the last expiry time we passed to the kernel.  Without
-	 * this we might be wasting a lot of cycles over time if the RAs are
-	 * frequent.
-	 *
-	 * Always update if we have no RA interval information or if the
-	 * expiry is moved forward.
-	 */
-	if (!rd->max_ra_interval || new_expiry < rd->kernel_expiry)
-		return true;
-
-	return rd->kernel_expiry < ra->start_time + rd->max_ra_interval * 10;
-}
-
 static void netconfig_set_icmp6_route_data(struct l_netconfig *nc,
 						struct netconfig_route_data *rd,
 						const struct l_icmp6_router *ra,
@@ -1167,46 +1236,24 @@ static void netconfig_set_icmp6_route_data(struct l_netconfig *nc,
 	 */
 	l_rtnl_route_set_lifetime(rd->route, valid_lifetime);
 
-	if (rd->last_ra_time) {
-		uint64_t interval = ra->start_time - rd->last_ra_time;
-
-		if (interval > rd->max_ra_interval)
-			rd->max_ra_interval = interval;
-	}
-
-	rd->last_ra_time = ra->start_time;
-
 	/*
 	 * valid_lifetime of 0 from a route_info means the route is being
 	 * removed so we wouldn't be here.  valid_lifetime of 0xffffffff
-	 * means no timeout.  Check if the lifetime is changing between
-	 * finite and infinite, or two finite values that result in expiry
-	 * time difference of more than a second -- to avoid emitting
-	 * updates for changes resulting only from the valid_lifetime one
-	 * second resolution and RA transmission jitter.  As RFC4861
-	 * Section 6.2.7 puts it: "Due to link propagation delays and
-	 * potentially poorly synchronized clocks between the routers such
-	 * comparison SHOULD allow some time skew."  The RFC talks about
-	 * routers processing one another's RAs but the same logic applies
-	 * here.
+	 * means no timeout.  Every advertised expiry must take effect even
+	 * if no further advertisements arrive (RFC 4861 section 6.3.4).
 	 */
 	if (valid_lifetime == 0xffffffff)
 		expiry = 0;
 
-	if ((expiry || old_expiry) &&
-			(!expiry || !old_expiry ||
-			 l_time_diff(expiry, old_expiry) > L_USEC_PER_SEC)) {
-		l_rtnl_route_set_expiry(rd->route, expiry);
+	l_rtnl_route_set_expiry(rd->route, expiry);
+	differs = differs || expiry != old_expiry;
 
-		differs = differs || !expiry || !old_expiry ||
-			netconfig_check_route_need_update(rd, ra,
-							expiry, old_expiry);
-	}
-
-	if (updated && differs && !netconfig_route_exists(nc->routes.added,
-								rd->route)) {
+	if (netconfig_route_exists(nc->routes.added, rd->route) ||
+			netconfig_route_exists(nc->routes.updated, rd->route))
+		rd->kernel_expiry = l_rtnl_route_get_expiry(rd->route);
+	else if (updated && differs) {
 		l_queue_push_tail(nc->routes.updated, rd->route);
-		rd->kernel_expiry = expiry;
+		rd->kernel_expiry = l_rtnl_route_get_expiry(rd->route);
 	}
 }
 
@@ -1219,6 +1266,10 @@ static void netconfig_remove_icmp6_route(struct l_netconfig *nc,
 
 	if (!l_queue_remove(nc->routes.added, rd->route))
 		l_queue_push_tail(nc->routes.removed, rd->route);
+	else
+		l_rtnl_route_free(rd->route);
+
+	l_free(rd);
 }
 
 static void netconfig_ra_timeout_cb(struct l_timeout *timeout, void *user_data)
@@ -1227,17 +1278,8 @@ static void netconfig_ra_timeout_cb(struct l_timeout *timeout, void *user_data)
 	struct netconfig_route_data *rd;
 
 	/* Withdraw routes reported while waiting for address configuration. */
-	while ((rd = l_queue_peek_head(nc->icmp_route_data))) {
-		bool added = l_queue_find(nc->routes.added,
-						netconfig_match, rd->route);
-
+	while ((rd = l_queue_peek_head(nc->icmp_route_data)))
 		netconfig_remove_icmp6_route(nc, rd);
-
-		if (added)
-			l_rtnl_route_free(rd->route);
-
-		l_free(rd);
-	}
 
 	if (!l_queue_isempty(nc->routes.removed))
 		netconfig_emit_event(nc, AF_INET6,
@@ -1397,7 +1439,9 @@ emit_event:
 	if (!l_queue_isempty(nc->routes.added) ||
 			!l_queue_isempty(nc->routes.updated) ||
 			!l_queue_isempty(nc->routes.removed) ||
-			!l_queue_isempty(nc->routes.expired) ||
+			l_queue_find(nc->routes.expired,
+					netconfig_match_route_family,
+					L_UINT_TO_PTR(AF_INET6)) ||
 			!l_queue_isempty(nc->addresses.added) ||
 			!l_queue_isempty(nc->addresses.updated) ||
 			l_queue_find(nc->addresses.expired,
@@ -1449,6 +1493,7 @@ LIB_EXPORT struct l_netconfig *l_netconfig_new(uint32_t ifindex)
 	nc->routes.added = l_queue_new();
 	nc->routes.updated = l_queue_new();
 	nc->routes.removed = l_queue_new();
+	nc->routes.expired = l_queue_new();
 	nc->icmp_route_data = l_queue_new();
 
 	nc->dhcp_client = l_dhcp_client_new(ifindex);
@@ -1502,6 +1547,7 @@ LIB_EXPORT void l_netconfig_destroy(struct l_netconfig *netconfig)
 	l_queue_destroy(netconfig->routes.added, NULL);
 	l_queue_destroy(netconfig->routes.updated, NULL);
 	l_queue_destroy(netconfig->routes.removed, NULL);
+	l_queue_destroy(netconfig->routes.expired, NULL);
 	l_queue_destroy(netconfig->icmp_route_data, NULL);
 	l_queue_destroy(netconfig->slaac_domains, NULL);
 	l_queue_destroy(netconfig->slaac_dnses, NULL);
@@ -1889,6 +1935,8 @@ static void netconfig_do_static_config(struct l_idle *idle, void *user_data)
 		netconfig_add_v4_static_address_routes(nc);
 		nc->v4_configured = true;
 		netconfig_emit_event(nc, AF_INET, L_NETCONFIG_EVENT_CONFIGURE);
+		if (!nc->started)
+			return;
 	}
 
 configure_ipv6:
@@ -2235,6 +2283,11 @@ LIB_EXPORT void l_netconfig_stop(struct l_netconfig *netconfig)
 	netconfig_addr_wait_unregister(netconfig, false);
 
 	netconfig_update_cleanup(netconfig, AF_UNSPEC);
+	/* Stop frees current objects even inside an event callback. */
+	l_queue_clear(netconfig->addresses.added, NULL);
+	l_queue_clear(netconfig->addresses.updated, NULL);
+	l_queue_clear(netconfig->routes.added, NULL);
+	l_queue_clear(netconfig->routes.updated, NULL);
 	l_queue_clear(netconfig->addresses.current,
 			(l_queue_destroy_func_t) l_rtnl_address_free);
 	l_queue_clear(netconfig->routes.current,
@@ -2282,6 +2335,10 @@ LIB_EXPORT void l_netconfig_unconfigure(struct l_netconfig *netconfig)
 {
 	const struct l_queue_entry *entry;
 
+	/* The enclosing callback already reports these removals. */
+	if (netconfig->event_time)
+		netconfig_defer_removed(netconfig);
+
 	if (netconfig->v4_configured) {
 		netconfig_remove_v4_address_routes(netconfig, false);
 		netconfig->v4_configured = false;
@@ -2313,10 +2370,18 @@ LIB_EXPORT void l_netconfig_unconfigure(struct l_netconfig *netconfig)
 	l_queue_clear(netconfig->routes.current, NULL);
 	l_queue_clear(netconfig->icmp_route_data, l_free);
 
-	if (!l_queue_isempty(netconfig->addresses.removed) ||
-			!l_queue_isempty(netconfig->routes.removed))
+	if (l_queue_find(netconfig->addresses.removed,
+					netconfig_match_address_family,
+					L_UINT_TO_PTR(AF_INET6)) ||
+			l_queue_find(netconfig->routes.removed,
+					netconfig_match_route_family,
+					L_UINT_TO_PTR(AF_INET6)))
 		netconfig_emit_event(netconfig, AF_INET6,
 					L_NETCONFIG_EVENT_UNCONFIGURE);
+
+	/* No expiry notification is needed after unconfiguring. */
+	l_idle_remove(l_steal_ptr(netconfig->signal_expired_work));
+	netconfig_expired_cleanup(netconfig, AF_UNSPEC);
 }
 
 LIB_EXPORT struct l_dhcp_client *l_netconfig_get_dhcp_client(

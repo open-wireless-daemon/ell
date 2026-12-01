@@ -359,6 +359,8 @@ unit_test_netconfig_LDFLAGS = -Wl,-wrap,l_icmp6_client_add_event_handler \
 				-Wl,-wrap,l_dhcp_client_get_lease \
 				-Wl,-wrap,l_dhcp_client_start \
 				-Wl,-wrap,l_dhcp6_client_set_event_handler \
+				-Wl,-wrap,l_dhcp6_client_get_lease \
+				-Wl,-wrap,l_dhcp6_client_start \
 				-Wl,-wrap,l_net_get_mac_address \
 				-Wl,-wrap,l_icmp6_client_start \
 				-Wl,-wrap,l_timeout_create \

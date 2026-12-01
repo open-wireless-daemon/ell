@@ -16,6 +16,7 @@
 
 #include <ell/ell.h>
 #include "ell/dhcp-private.h"
+#include "ell/dhcp6-private.h"
 #include "ell/icmp6-private.h"
 
 static l_icmp6_client_event_cb_t router_handler;
@@ -27,6 +28,8 @@ static struct l_dhcp_lease *dhcp_lease;
 static bool dhcp_start_result;
 static l_dhcp6_client_event_cb_t dhcp6_handler;
 static void *dhcp6_data;
+static struct l_dhcp6_lease *dhcp6_lease;
+static bool dhcp6_start_result = true;
 static struct l_timeout *ra_timeout;
 static l_timeout_notify_cb_t timeout_handler;
 static void *timeout_data;
@@ -68,6 +71,22 @@ bool __wrap_l_dhcp6_client_set_event_handler(struct l_dhcp6_client *client,
 	dhcp6_handler = handler;
 	dhcp6_data = user_data;
 	return true;
+}
+
+const struct l_dhcp6_lease *__wrap_l_dhcp6_client_get_lease(
+						struct l_dhcp6_client *client);
+
+const struct l_dhcp6_lease *__wrap_l_dhcp6_client_get_lease(
+						struct l_dhcp6_client *client)
+{
+	return dhcp6_lease;
+}
+
+bool __wrap_l_dhcp6_client_start(struct l_dhcp6_client *client);
+
+bool __wrap_l_dhcp6_client_start(struct l_dhcp6_client *client)
+{
+	return dhcp6_start_result;
 }
 
 bool __wrap_l_dhcp_client_set_event_handler(struct l_dhcp_client *client,
@@ -180,6 +199,8 @@ struct event_info {
 	unsigned int ipv4_events;
 	unsigned int ipv4_failed;
 	unsigned int ipv4_expired;
+	unsigned int ipv4_routes_expired;
+	unsigned int ipv4_routes_removed;
 	bool stop_on_ipv4_failure;
 	unsigned int configured;
 	unsigned int unconfigured;
@@ -189,6 +210,9 @@ struct event_info {
 	unsigned int removed;
 	unsigned int expired;
 	unsigned int routes_removed;
+	unsigned int routes_added;
+	unsigned int routes_updated;
+	unsigned int routes_expired;
 };
 
 static unsigned int count_entries(const struct l_queue_entry *entry)
@@ -206,8 +230,11 @@ static void event_handler(struct l_netconfig *nc, uint8_t family,
 {
 	struct event_info *info = user_data;
 	const struct l_queue_entry *added, *updated, *removed, *expired;
+	const struct l_queue_entry *r_added, *r_updated, *r_removed, *r_expired;
 
 	l_netconfig_get_addresses(nc, &added, &updated, &removed, &expired);
+	l_netconfig_get_routes(nc, &r_added, &r_updated, &r_removed,
+								&r_expired);
 
 	if (family == AF_INET) {
 		info->ipv4_events++;
@@ -216,6 +243,14 @@ static void event_handler(struct l_netconfig *nc, uint8_t family,
 		for (; expired; expired = expired->next)
 			info->ipv4_expired += l_rtnl_address_get_family(
 						expired->data) == AF_INET;
+
+		for (; r_expired; r_expired = r_expired->next)
+			info->ipv4_routes_expired += l_rtnl_route_get_family(
+						r_expired->data) == AF_INET;
+
+		for (; r_removed; r_removed = r_removed->next)
+			info->ipv4_routes_removed += l_rtnl_route_get_family(
+						r_removed->data) == AF_INET;
 
 		if (event == L_NETCONFIG_EVENT_FAILED &&
 						info->stop_on_ipv4_failure)
@@ -233,8 +268,10 @@ static void event_handler(struct l_netconfig *nc, uint8_t family,
 	info->updated = count_entries(updated);
 	info->removed = count_entries(removed);
 	info->expired = count_entries(expired);
-	l_netconfig_get_routes(nc, NULL, NULL, &removed, NULL);
-	info->routes_removed += count_entries(removed);
+	info->routes_removed += count_entries(r_removed);
+	info->routes_added = count_entries(r_added);
+	info->routes_updated = count_entries(r_updated);
+	info->routes_expired = count_entries(r_expired);
 }
 
 static struct l_netconfig *netconfig_new(struct event_info *info)
@@ -658,6 +695,7 @@ static void test_lifetime_precision(const void *data)
 
 static void test_ipv4_during_expiry(const void *data)
 {
+	unsigned int mode = L_PTR_TO_UINT(data);
 	struct event_info info = {};
 	struct l_netconfig *nc = netconfig_new(&info);
 	struct l_icmp6_router r;
@@ -675,20 +713,35 @@ static void test_ipv4_during_expiry(const void *data)
 
 	/* IPv4 configuration is pending in an idle callback. */
 	init_router(&r, 0);
+	if (mode >= 2) {
+		r.n_ac_prefixes = 0;
+		r.routes = &thread_route;
+		r.n_routes = 1;
+	}
+
 	receive_router(nc, &r);
 	assert(info.events == 1 && !info.ipv4_events);
 	test_time += 1800 * L_USEC_PER_SEC;
 
-	if (data)
-		assert(!l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL));
+	if (mode & 1) {
+		if (mode >= 2)
+			assert(!l_netconfig_get_routes(nc, NULL, NULL,
+								NULL, NULL));
+		else
+			assert(!l_netconfig_get_addresses(nc, NULL, NULL,
+								NULL, NULL));
+	}
 
 	l_main_iterate(0);
 	l_main_iterate(0);
 	assert(info.ipv4_events == 1);
 	assert(info.events == 2);
-	assert(info.expired == 1);
+	assert(info.expired == (mode < 2));
+	assert(info.routes_expired == (mode >= 2));
 	assert(count_entries(l_netconfig_get_addresses(nc, NULL, NULL,
 							NULL, &expired)) == 1);
+	assert(!expired);
+	l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired);
 	assert(!expired);
 	l_main_iterate(0);
 	assert(info.events == 2);
@@ -746,10 +799,11 @@ static void test_ipv4_expiry(const void *data)
 	struct l_dhcp_lease lease = {
 		.address = inet_addr("192.0.2.2"),
 		.subnet_mask = inet_addr("255.255.255.0"),
+		.router = inet_addr("192.0.2.1"),
+		.server_address = inet_addr("192.0.2.254"),
 		.lifetime = 300,
 	};
-	const struct l_queue_entry *routes, *expired;
-	struct l_rtnl_route *subnet_route;
+	const struct l_queue_entry *expired, *removed;
 	unsigned int events, i;
 
 	assert(l_main_init());
@@ -763,10 +817,11 @@ static void test_ipv4_expiry(const void *data)
 	dhcp_handler(l_netconfig_get_dhcp_client(nc),
 				L_DHCP_CLIENT_EVENT_LEASE_OBTAINED, dhcp_data);
 	assert(info.ipv4_events == 1);
-	routes = l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL);
-	assert(count_entries(routes) == 1);
-	subnet_route = routes->data;
+	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL,
+							NULL, NULL)) == 2);
 	init_router(&r, 0);
+	r.routes = &thread_route;
+	r.n_routes = 1;
 	receive_router(nc, &r);
 	assert(info.events == 1);
 
@@ -777,18 +832,21 @@ static void test_ipv4_expiry(const void *data)
 		assert(count_entries(expired) == 1);
 	}
 
-	dhcp_start_result = false;
+	dhcp_start_result = mode == 3;
 	dhcp_lease = NULL;
 	dhcp_handler(l_netconfig_get_dhcp_client(nc),
 				L_DHCP_CLIENT_EVENT_LEASE_EXPIRED, dhcp_data);
-	assert(info.ipv4_failed == 1);
+	assert(info.ipv4_failed == (mode != 3));
 	assert(info.ipv4_expired == 1);
-	/* The existing route-expiry path loses ownership of this route. */
-	l_rtnl_route_free(subnet_route);
+	assert(!info.ipv4_routes_expired);
+	assert(info.ipv4_routes_removed == 2);
 
 	/* FAILED reports its family's expiry once, preserving the other. */
 	l_netconfig_get_addresses(nc, NULL, NULL, NULL, &expired);
 	assert(count_entries(expired) == (mode == 1));
+	l_netconfig_get_routes(nc, NULL, NULL, &removed, &expired);
+	assert(count_entries(expired) == (mode == 1));
+	assert(!removed);
 
 	if (mode == 2) {
 		l_netconfig_destroy(nc);
@@ -797,12 +855,13 @@ static void test_ipv4_expiry(const void *data)
 	}
 
 	if (mode == 1) {
-		assert(l_rtnl_address_get_family(expired->data) == AF_INET6);
+		assert(l_rtnl_route_get_family(expired->data) == AF_INET6);
 		/* This event consumes IPv6 expiry before the idle runs. */
 		init_router(&r, 1);
 		r.lifetime = 0;
 		receive_router(nc, &r);
 		assert(info.events == 2 && info.expired == 1);
+		assert(info.routes_expired == 1);
 	}
 
 	events = info.events;
@@ -822,7 +881,372 @@ static void test_ipv4_expiry(const void *data)
 
 	l_netconfig_get_addresses(nc, NULL, NULL, NULL, &expired);
 	assert(!expired);
+	l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired);
+	assert(!expired);
 	l_netconfig_unconfigure(nc);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_unreported_ipv4(const void *data)
+{
+	unsigned int mode = L_PTR_TO_UINT(data);
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_dhcp_lease lease = {
+		.address = inet_addr("192.0.2.2"),
+		.subnet_mask = inet_addr("255.255.255.0"),
+		.router = inet_addr("192.0.2.1"),
+		.server_address = inet_addr("192.0.2.254"),
+		.lifetime = 300,
+	};
+	const struct l_queue_entry *added, *updated, *removed, *expired;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	lease.bound_time = test_time;
+	dhcp_lease = &lease;
+	dhcp_start_result = true;
+	l_netconfig_set_event_handler(nc, NULL, NULL, NULL);
+	assert(l_netconfig_start(nc));
+	dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_LEASE_OBTAINED, dhcp_data);
+	assert(count_entries(l_netconfig_get_addresses(nc, NULL, NULL,
+							NULL, NULL)) == 1);
+	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL,
+							NULL, NULL)) == 2);
+
+	lease.lifetime = 600;
+	dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_LEASE_RENEWED, dhcp_data);
+	l_netconfig_get_routes(nc, &added, &updated, &removed, &expired);
+	assert(count_entries(added) == 2 && !updated && !removed && !expired);
+	assert(l_rtnl_route_get_lifetime(added->data) == 600);
+
+	if (mode == 2) {
+		lease.address = inet_addr("192.0.2.3");
+		dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_IP_CHANGED, dhcp_data);
+		assert(count_entries(l_netconfig_get_routes(nc, &added,
+					&updated, &removed, &expired)) == 2);
+		assert(count_entries(added) == 2 && !updated && !removed &&
+								!expired);
+	}
+
+	if (mode >= 2)
+		l_netconfig_unconfigure(nc);
+	else {
+		dhcp_start_result = mode == 1;
+		dhcp_lease = NULL;
+		dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_LEASE_EXPIRED, dhcp_data);
+	}
+
+	assert(!l_netconfig_get_addresses(nc, &added, &updated,
+							&removed, &expired));
+	assert(!added && !updated && !removed && !expired);
+	assert(!l_netconfig_get_routes(nc, &added, &updated,
+							&removed, &expired));
+	assert(!added && !updated && !removed && !expired);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_route_expiry(const void *data)
+{
+	unsigned int mode = L_PTR_TO_UINT(data);
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct route_info routes[2] = { thread_route, thread_route };
+	const struct l_queue_entry *current, *added, *expired;
+	unsigned int lifetime = 60;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	init_router(&r, 0);
+	r.n_ac_prefixes = 0;
+	r.lifetime = lifetime;
+	routes[0].valid_lifetime = lifetime;
+	routes[1].onlink = true;
+	routes[1].valid_lifetime = UINT32_MAX;
+	r.routes = routes;
+	r.n_routes = L_ARRAY_SIZE(routes);
+	if (mode == 3)
+		l_netconfig_set_event_handler(nc, NULL, NULL, NULL);
+
+	receive_router(nc, &r);
+	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL,
+							NULL, NULL)) == 3);
+
+	if (mode == 1) {
+		/* A refresh changes both finite routes' expiry. */
+		test_time += 2 * L_USEC_PER_SEC;
+		r.start_time = test_time;
+		lifetime = 20;
+		r.lifetime = lifetime;
+		routes[0].valid_lifetime = lifetime;
+		receive_router(nc, &r);
+		assert(info.routes_updated == 2);
+	}
+
+	test_time += lifetime * L_USEC_PER_SEC - 1;
+	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL,
+							NULL, NULL)) == 3);
+	test_time++;
+	if (mode == 2) {
+		/* An RA can report expiry without a separate idle event. */
+		r.start_time = test_time;
+		r.lifetime = 0;
+		r.n_routes = 0;
+		receive_router(nc, &r);
+		assert(info.routes_expired == 2);
+	}
+
+	current = l_netconfig_get_routes(nc, &added, NULL, NULL, &expired);
+	assert(count_entries(current) == 1);
+	assert(count_entries(added) == (mode == 3));
+	assert(count_entries(expired) == (mode == 2 || mode == 3 ? 0 : 2));
+	if (mode == 4) {
+		/* Stop must free queued expiry and cancel its notification. */
+		l_netconfig_stop(nc);
+		l_main_iterate(0);
+		assert(info.events == 1);
+	} else {
+		l_main_iterate(0);
+		assert(info.events == (mode == 3 ? 0 : mode == 1 ? 3 : 2));
+		assert(info.routes_expired == (mode == 3 ? 0 : 2));
+		test_time += UINT32_MAX * L_USEC_PER_SEC;
+		current = l_netconfig_get_routes(nc, NULL, NULL,
+								NULL, &expired);
+		assert(count_entries(current) == 1 && !expired);
+	}
+
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_route_pending_update(const void *data)
+{
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct route_info routes[2] = { thread_route, thread_route };
+	const struct l_queue_entry *current, *expired;
+	uint64_t expiry;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	init_router(&r, 0);
+	r.n_ac_prefixes = 0;
+	r.routes = routes;
+	r.n_routes = 1;
+	routes[0].onlink = true;
+	routes[0].valid_lifetime = 60;
+	routes[1].onlink = true;
+	receive_router(nc, &r);
+
+	/* The second PIO changes a route already queued for an update. */
+	test_time += 2 * L_USEC_PER_SEC;
+	r.start_time = test_time;
+	routes[0].valid_lifetime = 20;
+	if (data)
+		routes[1].valid_lifetime = 21;
+
+	r.n_routes = L_ARRAY_SIZE(routes);
+	receive_router(nc, &r);
+	assert(info.events == 2 && info.routes_updated == 1);
+	current = l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL);
+	assert(count_entries(current) == 1);
+	expiry = test_time + routes[1].valid_lifetime * L_USEC_PER_SEC;
+	assert(l_rtnl_route_get_expiry(current->data) == expiry);
+
+	/* Retain the route past the first PIO's expiry, until the last. */
+	test_time += 20 * L_USEC_PER_SEC;
+	current = l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired);
+	assert(count_entries(current) == 1 && !expired);
+	test_time = expiry - 1;
+	current = l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired);
+	assert(count_entries(current) == 1 && !expired);
+	test_time++;
+	assert(!l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired));
+	assert(count_entries(expired) == 1);
+	l_main_iterate(0);
+	assert(info.events == 3 && info.routes_expired == 1);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_route_unconfigure_expiry(const void *data)
+{
+	unsigned int mode = L_PTR_TO_UINT(data);
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct route_info route = thread_route;
+	const struct l_queue_entry *expired;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	init_router(&r, 0);
+	if (mode < 2) {
+		r.n_ac_prefixes = 0;
+		r.routes = &route;
+		r.n_routes = 1;
+		route.valid_lifetime = 60;
+	}
+
+	receive_router(nc, &r);
+	test_time += (mode < 2 ? 60 : 1800) * L_USEC_PER_SEC;
+	if (mode < 2)
+		assert(!l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired));
+	else
+		assert(!l_netconfig_get_addresses(nc, NULL, NULL,
+							NULL, &expired));
+
+	assert(count_entries(expired) == 1);
+
+	if (mode & 1)
+		l_netconfig_set_event_handler(nc, NULL, NULL, NULL);
+
+	l_netconfig_unconfigure(nc);
+	l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired);
+	assert(!expired);
+	l_netconfig_get_addresses(nc, NULL, NULL, NULL, &expired);
+	assert(!expired);
+	l_main_iterate(0);
+	assert(info.events == 1);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void getter_callback_handler(struct l_netconfig *nc, uint8_t family,
+				enum l_netconfig_event event, void *user_data)
+{
+	struct event_info *info = user_data;
+	const struct l_queue_entry *current, *added;
+	uint64_t expiry;
+
+	event_handler(nc, family, event, info);
+	if (info->events != 1)
+		return;
+
+	if (info->added) {
+		current = l_netconfig_get_addresses(nc, &added,
+							NULL, NULL, NULL);
+		assert(count_entries(current) == 1);
+		assert(count_entries(added) == 1);
+		l_rtnl_address_get_expiry(added->data, NULL, &expiry);
+		test_time = expiry + 1;
+		l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL);
+		assert(l_rtnl_address_get_family(added->data) == AF_INET6);
+		assert(l_rtnl_address_get_family(current->data) == AF_INET6);
+		return;
+	}
+
+	current = l_netconfig_get_routes(nc, &added, NULL, NULL, NULL);
+	assert(count_entries(current) == 1 && count_entries(added) == 1);
+	expiry = l_rtnl_route_get_expiry(added->data);
+	test_time += 2 * L_USEC_PER_SEC;
+	l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL);
+
+	/* A second getter must not invalidate entries borrowed by this one. */
+	assert(l_rtnl_route_get_expiry(added->data) == expiry);
+	assert(l_rtnl_route_get_expiry(current->data) == expiry);
+}
+
+static void test_getter_callback(const void *data)
+{
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct route_info route = thread_route;
+	const struct l_queue_entry *expired;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	l_netconfig_set_event_handler(nc, getter_callback_handler, &info, NULL);
+	assert(l_netconfig_start(nc));
+	init_router(&r, 0);
+	if (!data) {
+		r.n_ac_prefixes = 0;
+		r.routes = &route;
+		r.n_routes = 1;
+		route.valid_lifetime = 1;
+	}
+
+	receive_router(nc, &r);
+	assert(info.events == 1);
+
+	/* Outside the callback, the getter must discover the expiry. */
+	if (data)
+		assert(!l_netconfig_get_addresses(nc, NULL, NULL,
+							NULL, &expired));
+	else
+		assert(!l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired));
+
+	assert(count_entries(expired) == 1);
+	l_main_iterate(0);
+	assert(info.events == 2);
+	assert(info.routes_expired == !data && info.expired == !!data);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_route_withdrawal(const void *data)
+{
+	unsigned int mode = L_PTR_TO_UINT(data), i;
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct route_info routes[3] = {
+		thread_route, thread_route, thread_route
+	};
+	const struct l_queue_entry *added, *updated, *removed, *expired;
+
+	assert(l_main_init());
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	init_router(&r, 0);
+	r.n_ac_prefixes = 0;
+	r.lifetime = 60;
+	r.routes = routes;
+	r.n_routes = 1;
+	for (i = 0; i < L_ARRAY_SIZE(routes); i++)
+		routes[i].onlink = true;
+
+	if (mode == 1)
+		l_netconfig_set_event_handler(nc, NULL, NULL, NULL);
+
+	receive_router(nc, &r);
+	r.lifetime = 0;
+	routes[0].valid_lifetime = 0;
+	if (mode == 2) {
+		/* Repeated on-link options update and then withdraw a route. */
+		routes[0].valid_lifetime = 40;
+		routes[1].valid_lifetime = 20;
+		routes[2].valid_lifetime = 0;
+		r.n_routes = L_ARRAY_SIZE(routes);
+	}
+
+	receive_router(nc, &r);
+	assert(!l_netconfig_get_routes(nc, &added, &updated,
+							&removed, &expired));
+	assert(!added && !updated && !removed && !expired);
+	assert(info.routes_removed == (mode == 1 ? 0 : 2));
+	assert(!info.routes_updated);
 	l_netconfig_destroy(nc);
 	assert(l_main_exit());
 }
@@ -844,13 +1268,16 @@ static void test_ra_timeout(const void *data)
 	r.n_ac_prefixes = 0;
 	r.routes = &thread_route;
 	r.n_routes = 1;
+	if (next == 3)
+		l_netconfig_set_event_handler(nc, NULL, NULL, NULL);
+
 	receive_router(nc, &r);
 	assert(ra_timeout);
 	assert(!info.failed && !info.configured);
 	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL,
 							NULL, NULL)) == 1);
 
-	if (next) {
+	if (next && next != 3) {
 		init_router(&r, 1);
 		if (next == 2) {
 			r.managed = true;
@@ -864,13 +1291,399 @@ static void test_ra_timeout(const void *data)
 	} else {
 		timeout_handler(ra_timeout, timeout_data);
 		assert(!ra_timeout);
-		assert(info.failed == 1);
-		assert(info.unconfigured == 1);
-		assert(info.routes_removed == 1);
+		assert(info.failed == (next != 3));
+		assert(info.unconfigured == (next != 3));
+		assert(info.routes_removed == (next != 3));
 		assert(!l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL));
 	}
 
 	l_netconfig_unconfigure(nc);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_route_lifetime(const void *data)
+{
+	unsigned int mode = L_PTR_TO_UINT(data);
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct route_info routes[2] = { thread_route, thread_route };
+	const struct l_queue_entry *current, *expired;
+	uint64_t expiry;
+	unsigned int count = mode == 1 ? 2 : 1;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	init_router(&r, 0);
+	r.n_ac_prefixes = 0;
+	r.routes = routes;
+	r.n_routes = 1;
+	if (!mode) {
+		routes[0].onlink = true;
+		routes[1].onlink = true;
+		routes[0].valid_lifetime = 60;
+		routes[1].valid_lifetime = 59;
+		r.n_routes = 2;
+	} else if (mode == 1)
+		r.lifetime = 1800;
+
+	receive_router(nc, &r);
+	expiry = test_time + 59 * L_USEC_PER_SEC;
+	if (mode == 1) {
+		/* A refresh must take effect even if no more RAs arrive. */
+		test_time += 30 * L_USEC_PER_SEC;
+		r.start_time = test_time;
+		receive_router(nc, &r);
+		assert(info.events == 2 && info.routes_updated == 2);
+		expiry = test_time + 1800 * L_USEC_PER_SEC;
+		receive_router(nc, &r);
+		assert(info.events == 2);
+		test_time += 1770 * L_USEC_PER_SEC;
+	} else if (mode == 2) {
+		/* Infinite refresh must cancel the previously finite expiry. */
+		routes[0].valid_lifetime = UINT32_MAX;
+		receive_router(nc, &r);
+		current = l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL);
+		assert(current && !l_rtnl_route_get_expiry(current->data));
+		test_time += 1800 * L_USEC_PER_SEC;
+		assert(l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL));
+		r.start_time = test_time;
+		routes[0].valid_lifetime = 60;
+		receive_router(nc, &r);
+		assert(info.events == 3 && info.routes_updated == 1);
+		expiry = test_time + 60 * L_USEC_PER_SEC;
+	}
+
+	current = l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired);
+	assert(count_entries(current) == count && !expired);
+	assert(l_rtnl_route_get_expiry(current->data) == expiry);
+	test_time = expiry - 1;
+	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL,
+							NULL, NULL)) == count);
+	test_time++;
+	assert(!l_netconfig_get_routes(nc, NULL, NULL, NULL, &expired));
+	assert(count_entries(expired) == count);
+	l_main_iterate(0);
+	assert(info.routes_expired == count);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_unreported_ipv6(const void *data)
+{
+	unsigned int mode = L_PTR_TO_UINT(data);
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct l_dhcp6_lease lease = {
+		.have_na = true,
+		.ia_na.info.preferred_lifetime = 300,
+		.ia_na.info.valid_lifetime = 300,
+		.ia_na.info.prefix_len = 64,
+	};
+	struct l_rtnl_address *address;
+	const struct l_queue_entry *added, *updated, *removed, *expired;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	l_netconfig_set_event_handler(nc, NULL, NULL, NULL);
+	if (!mode) {
+		address = l_rtnl_address_new("2001:db8::5", 64);
+		assert(l_netconfig_set_static_addr(nc, AF_INET6, address));
+		l_rtnl_address_free(address);
+	}
+
+	assert(l_netconfig_start(nc));
+	if (!mode)
+		l_main_iterate(0);
+	else {
+		lease.start_time = test_time;
+		assert(inet_pton(AF_INET6, "2001:db8::5",
+						lease.ia_na.info.addr) == 1);
+		dhcp6_lease = &lease;
+		init_router(&r, 0);
+		r.n_ac_prefixes = 0;
+		r.managed = true;
+		receive_router(nc, &r);
+		dhcp6_handler(l_netconfig_get_dhcp6_client(nc),
+				L_DHCP6_CLIENT_EVENT_LEASE_OBTAINED,
+				dhcp6_data);
+	}
+
+	assert(count_entries(l_netconfig_get_addresses(nc, NULL,
+						NULL, NULL, NULL)) == 1);
+	if (mode == 2) {
+		lease.ia_na.info.addr[15]++;
+		dhcp6_handler(l_netconfig_get_dhcp6_client(nc),
+				L_DHCP6_CLIENT_EVENT_IP_CHANGED, dhcp6_data);
+	}
+
+	if (mode == 1) {
+		dhcp6_start_result = false;
+		dhcp6_lease = NULL;
+		dhcp6_handler(l_netconfig_get_dhcp6_client(nc),
+				L_DHCP6_CLIENT_EVENT_LEASE_EXPIRED, dhcp6_data);
+	} else
+		l_netconfig_unconfigure(nc);
+
+	assert(!l_netconfig_get_addresses(nc, &added, &updated,
+							&removed, &expired));
+	assert(!added && !updated && !removed && !expired);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void unconfigure_callback_handler(struct l_netconfig *nc, uint8_t family,
+				enum l_netconfig_event event, void *user_data)
+{
+	const struct l_queue_entry *expired, *r_expired, *r_removed;
+	unsigned int n_expired, n_r_expired;
+
+	event_handler(nc, family, event, user_data);
+	if (family != AF_INET || event != L_NETCONFIG_EVENT_FAILED)
+		return;
+
+	l_netconfig_get_addresses(nc, NULL, NULL, NULL, &expired);
+	l_netconfig_get_routes(nc, NULL, NULL, &r_removed, &r_expired);
+	n_expired = count_entries(expired);
+	n_r_expired = count_entries(r_expired);
+	assert(n_expired);
+	l_netconfig_unconfigure(nc);
+
+	/* Nested events must not free the outer callback's borrowed lists. */
+	assert(count_entries(expired) == n_expired);
+	assert(count_entries(r_expired) == n_r_expired);
+	for (; expired; expired = expired->next)
+		assert(l_rtnl_address_get_family(expired->data));
+
+	for (; r_expired; r_expired = r_expired->next)
+		assert(l_rtnl_route_get_family(r_expired->data));
+
+	if (r_removed)
+		assert(l_rtnl_route_get_family(r_removed->data) == AF_INET);
+}
+
+static void test_unconfigure_callback(const void *data)
+{
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+	struct autoconf_prefix_info prefix = prefixes[0];
+	struct route_info routes[2] = { thread_route, thread_route };
+	struct l_dhcp_lease lease = {
+		.address = inet_addr("192.0.2.2"),
+		.subnet_mask = inet_addr("255.255.255.0"),
+		.router = inet_addr("192.0.2.1"),
+		.server_address = inet_addr("192.0.2.254"),
+		.lifetime = 1,
+	};
+	const struct l_queue_entry *expired, *removed;
+	unsigned int events;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	lease.bound_time = test_time;
+	dhcp_lease = &lease;
+	dhcp_start_result = true;
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	l_netconfig_set_event_handler(nc, unconfigure_callback_handler,
+								&info, NULL);
+	assert(l_netconfig_start(nc));
+	dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_LEASE_OBTAINED, dhcp_data);
+	if (data) {
+		init_router(&r, 0);
+		prefix.valid_lifetime = prefix.preferred_lifetime = 1;
+		r.ac_prefixes = &prefix;
+		r.routes = routes;
+		r.n_routes = 2;
+		routes[0].valid_lifetime = 1;
+		routes[1].valid_lifetime = 60;
+		routes[1].onlink = true;
+		receive_router(nc, &r);
+	}
+
+	test_time += 2 * L_USEC_PER_SEC;
+	l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL);
+	l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL);
+	dhcp_start_result = false;
+	dhcp_lease = NULL;
+	dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_LEASE_EXPIRED, dhcp_data);
+	assert(info.ipv4_failed == 1);
+	assert(info.unconfigured == !!data);
+	assert(!l_netconfig_get_addresses(nc, NULL, NULL, &removed, &expired));
+	assert(!removed && !expired);
+	assert(!l_netconfig_get_routes(nc, NULL, NULL, &removed, &expired));
+	assert(!removed && !expired);
+	events = info.events;
+	l_main_iterate(0);
+	assert(info.events == events);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void stop_callback_handler(struct l_netconfig *nc, uint8_t family,
+				enum l_netconfig_event event, void *user_data)
+{
+	const struct l_queue_entry *added, *updated;
+
+	l_netconfig_stop(nc);
+	assert(!l_netconfig_get_addresses(nc, &added, &updated, NULL, NULL));
+	assert(!added && !updated);
+	assert(!l_netconfig_get_routes(nc, &added, &updated, NULL, NULL));
+	assert(!added && !updated);
+}
+
+static void test_stop_callback(const void *data)
+{
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_icmp6_router r;
+
+	assert(l_main_init());
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	l_netconfig_set_event_handler(nc, stop_callback_handler, NULL, NULL);
+	assert(l_netconfig_start(nc));
+	init_router(&r, 1);
+	receive_router(nc, &r);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+struct nested_removal_info {
+	const struct l_queue_entry *addresses;
+	const struct l_queue_entry *routes;
+	unsigned int events;
+	unsigned int mode;
+};
+
+static void check_removed_entries(const struct l_queue_entry *addresses,
+			const struct l_queue_entry *routes, uint8_t family)
+{
+	assert(count_entries(addresses) == 1);
+	assert(count_entries(routes) == (family == AF_INET ? 2 : 1));
+	assert(l_rtnl_address_get_family(addresses->data) == family);
+	for (; routes; routes = routes->next)
+		assert(l_rtnl_route_get_family(routes->data) == family);
+}
+
+static void nested_removal_handler(struct l_netconfig *nc, uint8_t family,
+				enum l_netconfig_event event, void *user_data)
+{
+	struct nested_removal_info *info = user_data;
+	const struct l_queue_entry *addresses, *routes;
+
+	if (family == AF_INET && event == L_NETCONFIG_EVENT_UPDATE) {
+		l_netconfig_unconfigure(nc);
+		assert(info->events == 2);
+		check_removed_entries(info->addresses, info->routes, AF_INET);
+
+		/* Completed nested notifications must not be replayed. */
+		l_netconfig_get_addresses(nc, NULL, NULL, &addresses, NULL);
+		l_netconfig_get_routes(nc, NULL, NULL, &routes, NULL);
+		assert(!addresses && !routes);
+		l_netconfig_unconfigure(nc);
+		assert(info->events == 2);
+		return;
+	}
+
+	if (event != L_NETCONFIG_EVENT_UNCONFIGURE)
+		return;
+
+	info->events++;
+	l_netconfig_get_addresses(nc, NULL, NULL, &addresses, NULL);
+	l_netconfig_get_routes(nc, NULL, NULL, &routes, NULL);
+	check_removed_entries(addresses, routes, family);
+	if (family == AF_INET) {
+		info->addresses = addresses;
+		info->routes = routes;
+		if (info->mode == 2)
+			l_netconfig_unconfigure(nc);
+	} else {
+		/* Earlier entries survive until the outer callback ends. */
+		check_removed_entries(info->addresses, info->routes, AF_INET);
+		if (info->mode == 1)
+			l_netconfig_stop(nc);
+	}
+
+	check_removed_entries(addresses, routes, family);
+}
+
+static void test_nested_removals(const void *data)
+{
+	struct event_info events = {};
+	struct nested_removal_info info = { .mode = L_PTR_TO_UINT(data) };
+	struct l_netconfig *nc = netconfig_new(&events);
+	struct l_icmp6_router r;
+	struct l_dhcp_lease lease = {
+		.address = inet_addr("192.0.2.2"),
+		.subnet_mask = inet_addr("255.255.255.0"),
+		.router = inet_addr("192.0.2.1"),
+		.server_address = inet_addr("192.0.2.254"),
+		.lifetime = 300,
+	};
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	lease.bound_time = test_time;
+	dhcp_lease = &lease;
+	dhcp_start_result = true;
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	l_netconfig_set_event_handler(nc, nested_removal_handler, &info, NULL);
+	assert(l_netconfig_start(nc));
+	dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_LEASE_OBTAINED, dhcp_data);
+	init_router(&r, 1);
+	receive_router(nc, &r);
+	dhcp_handler(l_netconfig_get_dhcp_client(nc),
+				L_DHCP_CLIENT_EVENT_LEASE_RENEWED, dhcp_data);
+	assert(!l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL));
+	assert(!l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL));
+	l_main_iterate(0);
+	assert(info.events == 2);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void static_stop_handler(struct l_netconfig *nc, uint8_t family,
+				enum l_netconfig_event event, void *user_data)
+{
+	struct event_info *info = user_data;
+
+	event_handler(nc, family, event, info);
+	if (family == AF_INET && event == L_NETCONFIG_EVENT_CONFIGURE)
+		l_netconfig_stop(nc);
+}
+
+static void test_static_stop(const void *data)
+{
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct l_rtnl_address *addr;
+
+	assert(l_main_init());
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_set_acd_enabled(nc, false));
+	addr = l_rtnl_address_new("192.0.2.5", 24);
+	assert(l_netconfig_set_static_addr(nc, AF_INET, addr));
+	l_rtnl_address_free(addr);
+	addr = l_rtnl_address_new("2001:db8::5", 64);
+	assert(l_netconfig_set_static_addr(nc, AF_INET6, addr));
+	l_rtnl_address_free(addr);
+	l_netconfig_set_event_handler(nc, static_stop_handler, &info, NULL);
+	assert(l_netconfig_start(nc));
+	l_main_iterate(0);
+	assert(info.ipv4_events == 1 && !info.events);
+	assert(!l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL));
+	assert(!l_netconfig_get_routes(nc, NULL, NULL, NULL, NULL));
 	l_netconfig_destroy(nc);
 	assert(l_main_exit());
 }
@@ -919,6 +1732,10 @@ int main(int argc, char *argv[])
 									NULL);
 	l_test_add("SLAAC: expiry before IPv4 event", test_ipv4_during_expiry,
 							L_UINT_TO_PTR(1));
+	l_test_add("Routes: expiry during IPv4 event", test_ipv4_during_expiry,
+							L_UINT_TO_PTR(2));
+	l_test_add("Routes: expiry before IPv4 event", test_ipv4_during_expiry,
+							L_UINT_TO_PTR(3));
 	l_test_add("SLAAC: IPv4 expiry followed by RA", test_ipv4_expiry, NULL);
 	l_test_add("SLAAC: IPv4 expiry with pending idle", test_ipv4_expiry,
 							L_UINT_TO_PTR(1));
@@ -930,6 +1747,72 @@ int main(int argc, char *argv[])
 							L_UINT_TO_PTR(1));
 	l_test_add("SLAAC: DHCPv6 cancels RA timeout", test_ra_timeout,
 							L_UINT_TO_PTR(2));
+	l_test_add("Routes: unreported RA timeout", test_ra_timeout,
+							L_UINT_TO_PTR(3));
+	l_test_add("Routes: expiry from first RA", test_route_expiry, NULL);
+	l_test_add("Routes: expiry after refresh", test_route_expiry,
+							L_UINT_TO_PTR(1));
+	l_test_add("Routes: expiry reported by RA", test_route_expiry,
+							L_UINT_TO_PTR(2));
+	l_test_add("Routes: unreported expiry", test_route_expiry,
+							L_UINT_TO_PTR(3));
+	l_test_add("Routes: stop with pending expiry", test_route_expiry,
+							L_UINT_TO_PTR(4));
+	l_test_add("Routes: withdrawal", test_route_withdrawal, NULL);
+	l_test_add("Routes: unreported withdrawal", test_route_withdrawal,
+							L_UINT_TO_PTR(1));
+	l_test_add("Routes: update followed by withdrawal",
+				test_route_withdrawal, L_UINT_TO_PTR(2));
+	l_test_add("Routes: pending update expiry", test_route_pending_update,
+									NULL);
+	l_test_add("IPv4: unreported lease expiry", test_unreported_ipv4, NULL);
+	l_test_add("IPv4: unreported lease expiry with restart",
+					test_unreported_ipv4, L_UINT_TO_PTR(1));
+	l_test_add("IPv4: unreported IP change", test_unreported_ipv4,
+							L_UINT_TO_PTR(2));
+	l_test_add("IPv4: unreported unconfigure", test_unreported_ipv4,
+							L_UINT_TO_PTR(3));
+	l_test_add("Routes: getters during callback", test_getter_callback,
+									NULL);
+	l_test_add("Routes: unconfigure with pending expiry",
+					test_route_unconfigure_expiry, NULL);
+	l_test_add("Routes: unconfigure expiry without handler",
+			test_route_unconfigure_expiry, L_UINT_TO_PTR(1));
+	l_test_add("SLAAC: unconfigure with pending expiry",
+			test_route_unconfigure_expiry, L_UINT_TO_PTR(2));
+	l_test_add("SLAAC: unconfigure expiry without handler",
+			test_route_unconfigure_expiry, L_UINT_TO_PTR(3));
+	l_test_add("SLAAC: getters during callback", test_getter_callback,
+							L_UINT_TO_PTR(1));
+	l_test_add("Routes: one-second PIO change", test_route_lifetime, NULL);
+	l_test_add("Routes: first refresh", test_route_lifetime,
+							L_UINT_TO_PTR(1));
+	l_test_add("Routes: finite/infinite refresh", test_route_lifetime,
+							L_UINT_TO_PTR(2));
+	l_test_add("Routes: one-second pending update",
+				test_route_pending_update, L_UINT_TO_PTR(1));
+	l_test_add("IPv4: expiry with successful restart", test_ipv4_expiry,
+							L_UINT_TO_PTR(3));
+	l_test_add("IPv6: unreported static unconfigure", test_unreported_ipv6,
+									NULL);
+	l_test_add("IPv6: unreported lease expiry", test_unreported_ipv6,
+							L_UINT_TO_PTR(1));
+	l_test_add("IPv6: unreported IP change", test_unreported_ipv6,
+							L_UINT_TO_PTR(2));
+	l_test_add("Netconfig: unconfigure during failure",
+					test_unconfigure_callback, NULL);
+	l_test_add("Netconfig: nested IPv6 unconfigure",
+				test_unconfigure_callback, L_UINT_TO_PTR(1));
+	l_test_add("Netconfig: getters after callback stop", test_stop_callback,
+									NULL);
+	l_test_add("Netconfig: nested removal notifications",
+						test_nested_removals, NULL);
+	l_test_add("Netconfig: stop with borrowed removals",
+					test_nested_removals, L_UINT_TO_PTR(1));
+	l_test_add("Netconfig: recursive unconfigure", test_nested_removals,
+							L_UINT_TO_PTR(2));
+	l_test_add("Netconfig: stop during static configure", test_static_stop,
+									NULL);
 
 	return l_test_run();
 }
