@@ -1,7 +1,28 @@
 ELL - Embedded Linux library
 ****************************
 
-Copyright (C) 2011-2014  Intel Corporation. All rights reserved.
+Copyright (C) 2011-2014  Intel Corporation.
+Copyright (C) 2026 OWD contributors.
+
+
+This repository is the Open Wireless Daemon (OWD) project's maintained
+fork of the Embedded Linux library (ELL). The fork aims to continue
+security maintenance and fix correctness and interoperability bugs while
+preserving compatibility with existing applications.
+
+
+About this fork
+===============
+
+As of December 2026, upstream ELL appears to be unmaintained. Its latest
+commit is 002b32d7c091993c5036956bf92d2444aca1c799 (Release 0.83), dated
+March 13, 2026 [1]: more than eight months without an upstream commit.
+
+This fork is maintained alongside OWD, the maintained fork of IWD. Please
+use this project's GitHub issues and pull requests for bug reports and
+contributions. Project links are listed under Information below.
+
+[1] https://kernel.googlesource.com/pub/scm/libs/ell/ell/+/002b32d7c091993c5036956bf92d2444aca1c799
 
 
 Compilation and installation
@@ -48,11 +69,14 @@ Kernel configuration checklist:
 Information
 ===========
 
-Mailing list:
-	ell@lists.linux.dev
+Source:
+	https://github.com/open-wireless-daemon/ell
 
-IRC:
-	irc://irc.oftc.net/#ell
+Bug reports:
+	https://github.com/open-wireless-daemon/ell/issues
 
-For additional information about the project visit the ELL web site:
-	https://01.org/ell
+Contributions:
+	https://github.com/open-wireless-daemon/ell/pulls
+
+Open Wireless Daemon:
+	https://github.com/open-wireless-daemon/owd
