@@ -937,12 +937,13 @@ static void netconfig_process_slaac_prefixes(struct l_netconfig *nc,
 					prefix->prefix);
 		uint32_t p = prefix->preferred_lifetime;
 		uint32_t v = prefix->valid_lifetime;
+		uint64_t start_time = r->start_time;
 		uint64_t p_expiry, v_expiry;
 		uint64_t new_expiry = v != 0xffffffff ?
-					r->start_time + v * L_USEC_PER_SEC : 0;
+					start_time + v * L_USEC_PER_SEC : 0;
 
 		if (!addr) {
-			if (n_addresses >= max_slaac_addresses ||
+			if (!v || n_addresses >= max_slaac_addresses ||
 				(new_expiry && new_expiry <= l_time_now()))
 				continue;
 
@@ -953,22 +954,38 @@ static void netconfig_process_slaac_prefixes(struct l_netconfig *nc,
 
 		l_rtnl_address_get_expiry(addr, &p_expiry, &v_expiry);
 
+		if (!v) {
+			/* Clock adjustments can skew receive timestamps. */
+			start_time = l_time_now();
+
+			/* An outer callback can retain expired entries. */
+			if (v_expiry && v_expiry <= start_time)
+				continue;
+
+			new_expiry = start_time;
+		}
+
 		/* RFC4862 Section 5.5.3 e) */
 		if (v <= 120 * 60 && (!v_expiry || new_expiry < v_expiry)) {
-			uint64_t min_expiry = r->start_time +
+			uint64_t min_expiry = start_time +
 						120 * 60 * L_USEC_PER_SEC;
 
 			if (!v_expiry || v_expiry > min_expiry)
 				v_expiry = min_expiry;
 
-			v = (v_expiry - r->start_time) / L_USEC_PER_SEC;
+			v = (v_expiry - start_time) / L_USEC_PER_SEC;
+
+			/* Do not encode a finite lifetime as infinity. */
+			if (!v)
+				v = 1;
 		} else
 			v_expiry = new_expiry;
 
 		l_rtnl_address_set_lifetimes(addr,
 						p != 0xffffffff ? p : 0,
 						v != 0xffffffff ? v : 0);
-		p_expiry = p != 0xffffffff ? r->start_time + p * L_USEC_PER_SEC : 0;
+		p_expiry = p != 0xffffffff ?
+					start_time + p * L_USEC_PER_SEC : 0;
 		l_rtnl_address_set_expiry(addr, p_expiry, v_expiry);
 
 		if (!l_queue_find(nc->addresses.added, netconfig_match, addr) &&
@@ -1298,14 +1315,21 @@ static void netconfig_icmp6_event_handler(struct l_icmp6_client *client,
 	const struct l_icmp6_router *r;
 	struct netconfig_route_data *default_rd;
 	unsigned int i;
-	bool dns_updated = false;
+	bool dns_updated = false, have_slaac_prefix = false;
 
 	if (event != L_ICMP6_CLIENT_EVENT_ROUTER_FOUND)
 		return;
 
 	r = event_data;
 
-	if (nc->ra_timeout && (r->managed || r->n_ac_prefixes))
+	/* A withdrawal alone does not offer address configuration. */
+	for (i = 0; i < r->n_ac_prefixes; i++)
+		if (r->ac_prefixes[i].valid_lifetime) {
+			have_slaac_prefix = true;
+			break;
+		}
+
+	if (nc->ra_timeout && (r->managed || have_slaac_prefix))
 		l_timeout_remove(l_steal_ptr(nc->ra_timeout));
 
 	netconfig_expire_routes(nc);
@@ -1401,7 +1425,7 @@ process_nondefault_routes:
 	 * any of the prefixes allow SLAAC.
 	 */
 	if (nc->v6_auto_method == NETCONFIG_V6_METHOD_UNSET &&
-			r->n_ac_prefixes) {
+			have_slaac_prefix) {
 		if (l_icmp6_router_get_other(r)) {
 			nc->v6_auto_method = NETCONFIG_V6_METHOD_SLAAC_DHCP;
 			l_dhcp6_client_set_stateless(nc->dhcp6_client, true);

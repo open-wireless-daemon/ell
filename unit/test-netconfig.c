@@ -521,7 +521,7 @@ static void test_address_limit(const void *data)
 	struct autoconf_prefix_info prefix = prefixes[0];
 	struct autoconf_prefix_info batch[64];
 	uint64_t p, v;
-	unsigned int i;
+	unsigned int i, events;
 
 	test_time = l_time_now();
 	init_router(&r, 0);
@@ -556,6 +556,30 @@ static void test_address_limit(const void *data)
 	assert(l_rtnl_address_get_expiry(find_address(nc, addresses[0]),
 								&p, &v));
 	assert(v == test_time + 1800 * L_USEC_PER_SEC);
+
+	if (L_PTR_TO_UINT(data) == 2) {
+		/* Withdrawal updates the address without freeing a slot. */
+		prefix.preferred_lifetime = prefix.valid_lifetime = 0;
+		events = info.events;
+		receive_router(nc, &r);
+		assert(info.events == events + 1);
+		assert(!info.added && info.updated == 1);
+		assert(l_rtnl_address_get_expiry(find_address(nc, addresses[0]),
+								&p, &v));
+		assert(p == test_time);
+		assert(v == test_time + 1800 * L_USEC_PER_SEC);
+
+		/* Unknown withdrawals do not affect occupied slots. */
+		prefix.prefix[7] = 65;
+		events = info.events;
+		receive_router(nc, &r);
+		assert(info.events == events);
+		prefix.preferred_lifetime = prefix.valid_lifetime = 1800;
+		receive_router(nc, &r);
+		assert(info.events == events);
+		assert(count_entries(l_netconfig_get_addresses(nc, NULL, NULL,
+							NULL, NULL)) == 16);
+	}
 
 	/* Expired prefixes must free capacity before processing a new RA. */
 	test_time += 1800 * L_USEC_PER_SEC;
@@ -1688,6 +1712,324 @@ static void test_static_stop(const void *data)
 	assert(l_main_exit());
 }
 
+static void receive_prefixes(struct l_netconfig *nc,
+				const struct autoconf_prefix_info *prefixes,
+				unsigned int count, bool managed, bool onlink,
+				int64_t skew)
+{
+	struct {
+		struct nd_router_advert ra;
+		struct nd_opt_prefix_info pio[2];
+	} packet = {
+		.ra.nd_ra_type = ND_ROUTER_ADVERT,
+		.ra.nd_ra_flags_reserved = managed ? ND_RA_FLAG_MANAGED : 0,
+	};
+	struct l_icmp6_router *r;
+	uint8_t source[16];
+	unsigned int i;
+
+	assert(count <= L_ARRAY_SIZE(packet.pio));
+	assert(inet_pton(AF_INET6, "fe80::1", source) == 1);
+	for (i = 0; i < count; i++) {
+		struct nd_opt_prefix_info *pio = &packet.pio[i];
+
+		pio->nd_opt_pi_type = ND_OPT_PREFIX_INFORMATION;
+		pio->nd_opt_pi_len = 4;
+		pio->nd_opt_pi_prefix_len = 64;
+		pio->nd_opt_pi_flags_reserved = ND_OPT_PI_FLAG_AUTO |
+					(onlink ? ND_OPT_PI_FLAG_ONLINK : 0);
+		pio->nd_opt_pi_valid_time = htonl(prefixes[i].valid_lifetime);
+		pio->nd_opt_pi_preferred_time =
+					htonl(prefixes[i].preferred_lifetime);
+		memcpy(&pio->nd_opt_pi_prefix, prefixes[i].prefix, 8);
+	}
+
+	r = _icmp6_router_parse(&packet.ra,
+			sizeof(packet.ra) + count * sizeof(packet.pio[0]),
+			source, l_time_now() + skew);
+	assert(r);
+	receive_router(nc, r);
+	_icmp6_router_free(r);
+}
+
+static const struct zero_lifetime_test {
+	uint32_t initial;
+	uint64_t elapsed;
+	bool onlink;
+	int64_t skew;
+} zero_lifetime_tests[] = {
+	{ 1, L_USEC_PER_SEC / 2, true, 0 },
+	{ 1800, L_USEC_PER_SEC / 2, true, 0 },
+	{ 7200, L_USEC_PER_SEC / 2, true, 0 },
+	{ 7200, 0, true, 0 },
+	{ 7201, L_USEC_PER_SEC / 2, true, 0 },
+	{ UINT32_MAX, L_USEC_PER_SEC / 2, true, 0 },
+	{ 1800, L_USEC_PER_SEC / 2, false, 0 },
+	{ 1, 0, true, L_USEC_PER_SEC },
+	{ 1, 0, true, 2 * L_USEC_PER_SEC },
+	{ 1800, 0, true, L_USEC_PER_SEC },
+	{ 1, L_USEC_PER_SEC / 2, true, L_USEC_PER_SEC },
+	{ 7201, 0, true, 7202 * L_USEC_PER_SEC },
+	{ UINT32_MAX, 0, true, 2 * L_USEC_PER_SEC },
+	{ 1800, 0, true, -(int64_t) L_USEC_PER_SEC },
+	{ UINT32_MAX, 0, true, -3600 * (int64_t) L_USEC_PER_SEC },
+	{ UINT32_MAX, 0, true, -10800 * (int64_t) L_USEC_PER_SEC },
+};
+
+static void test_zero_lifetime(const void *data)
+{
+	const struct zero_lifetime_test *test = data;
+	uint32_t initial = test->initial;
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct autoconf_prefix_info prefix[] = { prefixes[0], prefixes[1] };
+	const struct l_rtnl_address *addr;
+	const struct l_queue_entry *expired;
+	uint64_t p, v, expiry;
+	unsigned int i, events;
+
+	assert(l_main_init());
+	test_time = 12 * 3600 * L_USEC_PER_SEC;
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	prefix[0].preferred_lifetime = prefix[0].valid_lifetime = initial;
+	prefix[1].preferred_lifetime = prefix[1].valid_lifetime = UINT32_MAX;
+	receive_prefixes(nc, prefix, 2, false, true, 0);
+	check_addresses(nc);
+	assert(info.configured == 1 && !ra_timeout);
+	addr = find_address(nc, addresses[0]);
+	expiry = test_time + initial * L_USEC_PER_SEC;
+	test_time += test->elapsed;
+	if (initial > 7200)
+		expiry = test_time + 7200 * L_USEC_PER_SEC;
+
+	prefix[0].preferred_lifetime = prefix[0].valid_lifetime = 0;
+	for (i = 0; i < 5; i++) {
+		uint32_t remaining = (expiry - test_time) / L_USEC_PER_SEC;
+
+		events = info.events;
+		receive_prefixes(nc, prefix, 1, false,
+						test->onlink, test->skew);
+		assert(info.events == events + 1);
+		assert(find_address(nc, addresses[0]) == addr);
+		assert(l_rtnl_address_get_expiry(addr, &p, &v));
+		assert(p == test_time && v == expiry);
+		assert(!l_rtnl_address_get_preferred_lifetime(addr));
+		assert(l_rtnl_address_get_valid_lifetime(addr) ==
+						(remaining ? remaining : 1));
+		assert(!info.added && info.updated == 1);
+		assert(!info.removed && !info.expired);
+		assert(info.routes_removed == (test->onlink ? 1 : 0));
+		test_time += 1000;
+	}
+
+	assert(l_rtnl_address_get_expiry(find_address(nc, addresses[1]),
+								&p, &v));
+	assert(!p && !v);
+	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL,
+					NULL, NULL)) == (test->onlink ? 1 : 2));
+	test_time = expiry - 1;
+	check_addresses(nc);
+	test_time++;
+	assert(count_entries(l_netconfig_get_addresses(nc, NULL, NULL,
+							NULL, &expired)) == 1);
+	assert(count_entries(expired) == 1);
+	l_main_iterate(0);
+	assert(info.expired == 1);
+
+	/* A later withdrawal must not recreate the expired address. */
+	events = info.events;
+	receive_prefixes(nc, prefix, 1, false, test->onlink, test->skew);
+	assert(!find_address(nc, addresses[0]));
+	assert(find_address(nc, addresses[1]));
+	assert(info.events == events);
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static void test_zero_lifetime_first(const void *data)
+{
+	unsigned int mode = L_PTR_TO_UINT(data);
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct autoconf_prefix_info prefix[] = { prefixes[0], prefixes[1] };
+	struct l_dhcp6_lease lease = {
+		.have_na = true,
+		.ia_na.info.preferred_lifetime = 300,
+		.ia_na.info.valid_lifetime = 300,
+		.ia_na.info.prefix_len = 64,
+	};
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	prefix[0].preferred_lifetime = prefix[0].valid_lifetime = 0;
+	if (mode >= 2) {
+		if (mode == 3) {
+			struct autoconf_prefix_info tmp = prefix[0];
+
+			prefix[0] = prefix[1];
+			prefix[1] = tmp;
+		}
+
+		receive_prefixes(nc, prefix, 2, false, true, 0);
+	} else {
+		receive_prefixes(nc, prefix, 1, false, true, 0);
+		assert(!info.events && !info.failed && ra_timeout);
+		assert(!l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL));
+		if (!mode)
+			receive_prefixes(nc, &prefix[1], 1, false, true, 0);
+		else {
+			/* Withdrawal must not select SLAAC ahead of DHCPv6. */
+			receive_prefixes(nc, prefix, 1, true, true, 0);
+			assert(!ra_timeout && !info.configured);
+			assert(inet_pton(AF_INET6, "2001:db8::5",
+						lease.ia_na.info.addr) == 1);
+			lease.start_time = test_time;
+			dhcp6_lease = &lease;
+			dhcp6_handler(l_netconfig_get_dhcp6_client(nc),
+					L_DHCP6_CLIENT_EVENT_LEASE_OBTAINED,
+					dhcp6_data);
+		}
+	}
+
+	assert(info.configured == 1 && !info.failed && !ra_timeout);
+	assert(count_entries(l_netconfig_get_addresses(nc, NULL,
+						NULL, NULL, NULL)) == 1);
+	assert(!find_address(nc, addresses[0]));
+	assert(find_address(nc, mode == 1 ? "2001:db8::5" : addresses[1]));
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+static const struct zero_duplicate_test {
+	uint32_t lifetime;
+	bool zero_first;
+} zero_duplicate_tests[] = {
+	{ 1800, false },
+	{ 1800, true },
+	{ UINT32_MAX, false },
+	{ UINT32_MAX, true },
+};
+
+static void test_zero_lifetime_duplicate(const void *data)
+{
+	const struct zero_duplicate_test *test = data;
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct autoconf_prefix_info prefix[] = { prefixes[0], prefixes[0] };
+	const struct l_rtnl_address *addr;
+	uint64_t p, v, expiry;
+	unsigned int events;
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	assert(l_netconfig_start(nc));
+	prefix[test->zero_first].preferred_lifetime = test->lifetime;
+	prefix[test->zero_first].valid_lifetime = test->lifetime;
+	prefix[!test->zero_first].preferred_lifetime = 0;
+	prefix[!test->zero_first].valid_lifetime = 0;
+	receive_prefixes(nc, prefix, 2, false, true, 0);
+	assert(info.events == 1 && info.configured == 1);
+	assert(info.added == 1 && !info.updated && !info.removed);
+	assert(count_entries(l_netconfig_get_addresses(nc, NULL,
+						NULL, NULL, NULL)) == 1);
+	addr = find_address(nc, addresses[0]);
+	assert(addr && l_rtnl_address_get_expiry(addr, &p, &v));
+
+	if (test->zero_first) {
+		expiry = test->lifetime == UINT32_MAX ? 0 :
+				test_time + test->lifetime * L_USEC_PER_SEC;
+		assert(p == expiry && v == expiry);
+	} else {
+		expiry = test_time + (test->lifetime == UINT32_MAX ?
+						7200 : 1800) * L_USEC_PER_SEC;
+		assert(p == test_time && v == expiry);
+	}
+
+	assert(count_entries(l_netconfig_get_routes(nc, NULL, NULL, NULL,
+					NULL)) == (test->zero_first ? 1 : 0));
+
+	if (!test->zero_first) {
+		/* Restore preference without changing valid expiry. */
+		test_time += L_USEC_PER_SEC;
+		prefix[0].preferred_lifetime = prefix[0].valid_lifetime = 100;
+		events = info.events;
+		receive_prefixes(nc, prefix, 1, false, true, 0);
+		assert(info.events == events + 1);
+		assert(!info.added && info.updated == 1);
+		assert(find_address(nc, addresses[0]) == addr);
+		assert(l_rtnl_address_get_expiry(addr, &p, &v));
+		assert(p == test_time + 100 * L_USEC_PER_SEC && v == expiry);
+	}
+
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
+struct zero_lifetime_expired_info {
+	unsigned int mode;
+	unsigned int calls;
+};
+
+static void zero_lifetime_expired_handler(struct l_netconfig *nc,
+				uint8_t family, enum l_netconfig_event event,
+				void *user_data)
+{
+	struct zero_lifetime_expired_info *info = user_data;
+	struct autoconf_prefix_info prefix = prefixes[0];
+	const struct l_queue_entry *entry;
+	const struct l_rtnl_address *addr;
+	uint64_t p, v, expiry;
+
+	if (event != L_NETCONFIG_EVENT_CONFIGURE)
+		return;
+
+	info->calls++;
+	entry = l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL);
+	assert(entry && !entry->next);
+	addr = entry->data;
+	assert(l_rtnl_address_get_expiry(addr, &p, &expiry));
+	test_time = expiry + (info->mode == 1 ? 0 : 1);
+	prefix.preferred_lifetime = prefix.valid_lifetime = 0;
+	receive_prefixes(nc, &prefix, 1, false, false,
+			info->mode == 2 ? -(int64_t) L_USEC_PER_SEC / 2 : 0);
+	assert(entry->data == addr);
+	assert(l_rtnl_address_get_expiry(addr, &p, &v));
+	assert(p == expiry && v == expiry);
+	assert(l_rtnl_address_get_preferred_lifetime(addr) == 1);
+	assert(l_rtnl_address_get_valid_lifetime(addr) == 1);
+}
+
+static void test_zero_lifetime_expired(const void *data)
+{
+	struct event_info info = {};
+	struct l_netconfig *nc = netconfig_new(&info);
+	struct autoconf_prefix_info prefix = prefixes[0];
+	struct zero_lifetime_expired_info expired_info = {
+		.mode = L_PTR_TO_UINT(data),
+	};
+
+	assert(l_main_init());
+	test_time = l_time_now();
+	assert(l_netconfig_set_family_enabled(nc, AF_INET, false));
+	assert(l_netconfig_set_family_enabled(nc, AF_INET6, true));
+	l_netconfig_set_event_handler(nc, zero_lifetime_expired_handler,
+							&expired_info, NULL);
+	assert(l_netconfig_start(nc));
+	prefix.preferred_lifetime = prefix.valid_lifetime = 1;
+	receive_prefixes(nc, &prefix, 1, false, true, 0);
+	assert(expired_info.calls == 1);
+	assert(!l_netconfig_get_addresses(nc, NULL, NULL, NULL, NULL));
+	l_netconfig_destroy(nc);
+	assert(l_main_exit());
+}
+
 int main(int argc, char *argv[])
 {
 	l_test_init(&argc, &argv);
@@ -1813,6 +2155,62 @@ int main(int argc, char *argv[])
 							L_UINT_TO_PTR(2));
 	l_test_add("Netconfig: stop during static configure", test_static_stop,
 									NULL);
+	l_test_add("SLAAC: zero lifetime with subsecond remaining",
+				test_zero_lifetime, &zero_lifetime_tests[0]);
+	l_test_add("SLAAC: zero lifetime with short remaining",
+				test_zero_lifetime, &zero_lifetime_tests[1]);
+	l_test_add("SLAAC: zero lifetime near two hours",
+				test_zero_lifetime, &zero_lifetime_tests[2]);
+	l_test_add("SLAAC: zero lifetime at two hours",
+				test_zero_lifetime, &zero_lifetime_tests[3]);
+	l_test_add("SLAAC: zero lifetime over two hours",
+				test_zero_lifetime, &zero_lifetime_tests[4]);
+	l_test_add("SLAAC: zero lifetime after infinite lifetime",
+				test_zero_lifetime, &zero_lifetime_tests[5]);
+	l_test_add("SLAAC: withdrawal without L flag",
+				test_zero_lifetime, &zero_lifetime_tests[6]);
+	l_test_add("SLAAC: withdrawal timestamp at expiry",
+				test_zero_lifetime, &zero_lifetime_tests[7]);
+	l_test_add("SLAAC: withdrawal timestamp past expiry",
+				test_zero_lifetime, &zero_lifetime_tests[8]);
+	l_test_add("SLAAC: future withdrawal before expiry",
+				test_zero_lifetime, &zero_lifetime_tests[9]);
+	l_test_add("SLAAC: future withdrawal with subsecond remaining",
+				test_zero_lifetime, &zero_lifetime_tests[10]);
+	l_test_add("SLAAC: future withdrawal with long remaining",
+				test_zero_lifetime, &zero_lifetime_tests[11]);
+	l_test_add("SLAAC: future withdrawal with infinite remaining",
+				test_zero_lifetime, &zero_lifetime_tests[12]);
+	l_test_add("SLAAC: stale withdrawal with short remaining",
+				test_zero_lifetime, &zero_lifetime_tests[13]);
+	l_test_add("SLAAC: withdrawal timestamp one hour old",
+				test_zero_lifetime, &zero_lifetime_tests[14]);
+	l_test_add("SLAAC: withdrawal timestamp three hours old",
+				test_zero_lifetime, &zero_lifetime_tests[15]);
+	l_test_add("SLAAC: withdrawal of borrowed expired address",
+					test_zero_lifetime_expired, NULL);
+	l_test_add("SLAAC: withdrawal at borrowed address expiry",
+				test_zero_lifetime_expired, L_UINT_TO_PTR(1));
+	l_test_add("SLAAC: stale withdrawal of borrowed expired address",
+				test_zero_lifetime_expired, L_UINT_TO_PTR(2));
+	l_test_add("SLAAC: withdrawal at address limit", test_address_limit,
+							L_UINT_TO_PTR(2));
+	l_test_add("SLAAC: withdrawal before usable prefix",
+						test_zero_lifetime_first, NULL);
+	l_test_add("SLAAC: withdrawal before managed RA",
+				test_zero_lifetime_first, L_UINT_TO_PTR(1));
+	l_test_add("SLAAC: withdrawn and usable prefixes",
+				test_zero_lifetime_first, L_UINT_TO_PTR(2));
+	l_test_add("SLAAC: usable and withdrawn prefixes",
+				test_zero_lifetime_first, L_UINT_TO_PTR(3));
+	l_test_add("SLAAC: duplicate live then withdrawn prefix",
+			test_zero_lifetime_duplicate, &zero_duplicate_tests[0]);
+	l_test_add("SLAAC: duplicate withdrawn then live prefix",
+			test_zero_lifetime_duplicate, &zero_duplicate_tests[1]);
+	l_test_add("SLAAC: duplicate infinite then withdrawn prefix",
+			test_zero_lifetime_duplicate, &zero_duplicate_tests[2]);
+	l_test_add("SLAAC: duplicate withdrawn then infinite prefix",
+			test_zero_lifetime_duplicate, &zero_duplicate_tests[3]);
 
 	return l_test_run();
 }

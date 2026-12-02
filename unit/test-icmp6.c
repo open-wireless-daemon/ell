@@ -19,6 +19,7 @@
 
 #include <ell/ell.h>
 #include "ell/dhcp-private.h"
+#include "ell/icmp6-private.h"
 
 static int packet_fd = -1;
 static int peer_fd = -1;
@@ -215,6 +216,62 @@ static void test_solicitations(const void *data)
 	assert(l_main_exit());
 }
 
+static const struct prefix_test {
+	const char *address;
+	uint8_t length;
+	uint8_t flags;
+	uint32_t valid;
+	uint32_t preferred;
+	unsigned int addresses;
+	unsigned int routes;
+} prefix_tests[] = {
+	{ "2001:db8:1::", 64, 0xc0, 0, 0, 1, 1 },
+	{ "2001:db8:1::", 64, 0xc0, 300, 0, 1, 1 },
+	{ "2001:db8:1::", 64, 0xc0, 0, 1, 0, 1 },
+	{ "2001:db8:1::", 64, 0x80, 0, 0, 0, 1 },
+	{ "2001:db8:1::", 64, 0x40, 0, 0, 1, 0 },
+	{ "fe80::", 64, 0xc0, 0, 0, 0, 0 },
+	{ "2001:db8:1::", 56, 0xc0, 0, 0, 0, 1 },
+};
+
+static void test_prefix(const void *data)
+{
+	const struct prefix_test *test = data;
+	struct {
+		struct nd_router_advert ra;
+		struct nd_opt_prefix_info pio;
+	} packet = {
+		.ra.nd_ra_type = ND_ROUTER_ADVERT,
+		.pio.nd_opt_pi_type = ND_OPT_PREFIX_INFORMATION,
+		.pio.nd_opt_pi_len = 4,
+		.pio.nd_opt_pi_prefix_len = test->length,
+		.pio.nd_opt_pi_flags_reserved = test->flags,
+		.pio.nd_opt_pi_valid_time = htonl(test->valid),
+		.pio.nd_opt_pi_preferred_time = htonl(test->preferred),
+	};
+	struct l_icmp6_router *r;
+	uint8_t source[16];
+
+	assert(inet_pton(AF_INET6, "fe80::1", source) == 1);
+	assert(inet_pton(AF_INET6, test->address,
+					&packet.pio.nd_opt_pi_prefix) == 1);
+	r = _icmp6_router_parse(&packet.ra, sizeof(packet), source, 1);
+	assert(r);
+	assert(r->n_ac_prefixes == test->addresses);
+	assert(r->n_routes == test->routes);
+	if (test->addresses) {
+		assert(r->ac_prefixes[0].valid_lifetime == test->valid);
+		assert(r->ac_prefixes[0].preferred_lifetime == test->preferred);
+		assert(!memcmp(r->ac_prefixes[0].prefix,
+					&packet.pio.nd_opt_pi_prefix, 8));
+	}
+
+	if (test->routes)
+		assert(r->routes[0].valid_lifetime == test->valid);
+
+	_icmp6_router_free(r);
+}
+
 int main(int argc, char *argv[])
 {
 	l_test_init(&argc, &argv);
@@ -222,5 +279,18 @@ int main(int argc, char *argv[])
 						test_solicitations, NULL);
 	l_test_add("ICMPv6: solicitations after default route withdrawal",
 					test_solicitations, L_UINT_TO_PTR(1));
+	l_test_add("ICMPv6: zero valid prefix lifetime", test_prefix,
+							&prefix_tests[0]);
+	l_test_add("ICMPv6: deprecated prefix", test_prefix, &prefix_tests[1]);
+	l_test_add("ICMPv6: preferred exceeds valid lifetime", test_prefix,
+							&prefix_tests[2]);
+	l_test_add("ICMPv6: withdrawal without A flag", test_prefix,
+							&prefix_tests[3]);
+	l_test_add("ICMPv6: withdrawal without L flag", test_prefix,
+							&prefix_tests[4]);
+	l_test_add("ICMPv6: link-local withdrawal", test_prefix,
+							&prefix_tests[5]);
+	l_test_add("ICMPv6: non-64-bit withdrawal", test_prefix,
+							&prefix_tests[6]);
 	return l_test_run();
 }

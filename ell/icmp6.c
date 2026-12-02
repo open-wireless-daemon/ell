@@ -827,8 +827,9 @@ static bool icmp6_prefix_parse_ac_info(const uint8_t *data,
 {
 	/*
 	 * Per RFC4862 we need to silently ignore prefixes with a
-	 * preferred lifetime longer than valid lifetime, those with
-	 * 0 valid lifetime and those with link-local prefixes.
+	 * preferred lifetime longer than valid lifetime and those with
+	 * link-local prefixes.  Zero valid lifetimes can update existing
+	 * addresses (Section 5.5.3 e).
 	 * Prefix Length must be 8 bytes (IPv6 address - Interface ID).
 	 */
 	if (data[2] != 64)
@@ -840,8 +841,7 @@ static bool icmp6_prefix_parse_ac_info(const uint8_t *data,
 	out->valid_lifetime = l_get_be32(data + 4);
 	out->preferred_lifetime = l_get_be32(data + 8);
 
-	if (out->valid_lifetime == 0 ||
-			out->preferred_lifetime > out->valid_lifetime)
+	if (out->preferred_lifetime > out->valid_lifetime)
 		return false;
 
 	memcpy(out->prefix, data + 16, 8);
