@@ -678,6 +678,7 @@ static int dhcp_client_receive_ack(struct l_dhcp_client *client,
 {
 	struct dhcp_message_iter iter;
 	struct l_dhcp_lease *lease;
+	bool invalid_domain;
 	int r;
 
 	CLIENT_DEBUG("");
@@ -688,7 +689,10 @@ static int dhcp_client_receive_ack(struct l_dhcp_client *client,
 	if (!_dhcp_message_iter_init(&iter, ack, len))
 		return -EINVAL;
 
-	lease = _dhcp_lease_parse_options(&iter);
+	lease = _dhcp_lease_parse_options(&iter, &invalid_domain);
+	if (invalid_domain)
+		CLIENT_DEBUG("Ignoring invalid Domain Name option");
+
 	if (!lease) {
 		CLIENT_WARN("Failed to parse DHCP options.");
 
@@ -759,6 +763,7 @@ static int dhcp_client_receive_offer(struct l_dhcp_client *client,
 {
 	struct dhcp_message_iter iter;
 	struct l_dhcp_lease *lease;
+	bool invalid_domain;
 
 	CLIENT_DEBUG("");
 
@@ -768,7 +773,10 @@ static int dhcp_client_receive_offer(struct l_dhcp_client *client,
 	if (!_dhcp_message_iter_init(&iter, offer, len))
 		return -EINVAL;
 
-	lease = _dhcp_lease_parse_options(&iter);
+	lease = _dhcp_lease_parse_options(&iter, &invalid_domain);
+	if (invalid_domain)
+		CLIENT_DEBUG("Ignoring invalid Domain Name option");
+
 	if (!lease)
 		return -ENOMSG;
 

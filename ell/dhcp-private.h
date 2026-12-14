@@ -163,7 +163,8 @@ struct l_dhcp_lease {
 
 struct l_dhcp_lease *_dhcp_lease_new(void);
 void _dhcp_lease_free(struct l_dhcp_lease *lease);
-struct l_dhcp_lease *_dhcp_lease_parse_options(struct dhcp_message_iter *iter);
+struct l_dhcp_lease *_dhcp_lease_parse_options(struct dhcp_message_iter *iter,
+						bool *out_invalid_domain);
 
 struct dhcp_message_builder {
 	unsigned int max;

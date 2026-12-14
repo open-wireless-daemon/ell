@@ -39,11 +39,14 @@ void _dhcp_lease_free(struct l_dhcp_lease *lease)
 	l_free(lease);
 }
 
-struct l_dhcp_lease *_dhcp_lease_parse_options(struct dhcp_message_iter *iter)
+struct l_dhcp_lease *_dhcp_lease_parse_options(struct dhcp_message_iter *iter,
+						bool *out_invalid_domain)
 {
 	struct l_dhcp_lease *lease = _dhcp_lease_new();
 	uint8_t t, l;
 	const void *v;
+
+	*out_invalid_domain = false;
 
 	while (_dhcp_message_iter_next(iter, &t, &l, &v)) {
 		switch (t) {
@@ -94,12 +97,13 @@ struct l_dhcp_lease *_dhcp_lease_parse_options(struct dhcp_message_iter *iter)
 			}
 			break;
 		case L_DHCP_OPTION_DOMAIN_NAME:
-			if (l < 1 || l > 253 || lease->domain_name)
-				goto error;
+			if (l < 1 || l > 253 || lease->domain_name ||
+							*out_invalid_domain)
+				goto bad_domain;
 
 			/* Disallow embedded NUL bytes. */
 			if (memchr(v, 0, l - 1))
-				goto error;
+				goto bad_domain;
 
 			/*
 			 * RFC2132 doesn't say whether ending NULLs are present
@@ -111,18 +115,23 @@ struct l_dhcp_lease *_dhcp_lease_parse_options(struct dhcp_message_iter *iter)
 				l -= 1;
 
 			if (!l_utf8_validate(v, l, NULL))
-				goto error;
+				goto bad_domain;
 
 			lease->domain_name = l_new(char, l + 1);
 
 			memcpy(lease->domain_name, v, l);
 
 			if (l_net_hostname_is_root(lease->domain_name))
-				goto error;
+				goto bad_domain;
 
 			if (l_net_hostname_is_localhost(lease->domain_name))
-				goto error;
+				goto bad_domain;
 
+			break;
+bad_domain:
+			l_free(lease->domain_name);
+			lease->domain_name = NULL;
+			*out_invalid_domain = true;
 			break;
 		case DHCP_OPTION_CLIENT_IDENTIFIER:
 			if (l < 1 || l > 253 || lease->client_id)
