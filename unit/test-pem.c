@@ -10,9 +10,14 @@
 #endif
 
 #include <assert.h>
-#include <sys/stat.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/keyctl.h>
 
 #include <ell/ell.h>
+
+#include "ell/useful.h"
 
 struct pem_test {
 	const char *input;
@@ -137,18 +142,41 @@ static const struct pem_from_data_test single_line_cert_chain = {
 		"-----END CERTIFICATE-----\n",
 };
 
-static bool pkcs8_key_parser_precheck(const void *data)
+static bool pkcs8_rejected(const char *path)
 {
-	struct stat st;
+	_auto_(l_free) uint8_t *der = NULL;
+	_auto_(l_free) char *label = NULL;
+	size_t len;
+	long key;
 
-	/*
-	 * Despite the path, this directory exists whether the module
-	 * is external or built-in.
-	 */
-	if (stat("/sys/module/pkcs8_key_parser", &st) < 0)
+	der = l_pem_load_file(path, &label, &len);
+	if (!der || strcmp(label, "PRIVATE KEY"))
 		return false;
 
-	return S_ISDIR(st.st_mode);
+	/* l_key_new() would cache the parent's thread keyring across fork. */
+	key = syscall(__NR_add_key, "asymmetric", "ell-pkcs8", der, len,
+						KEY_SPEC_THREAD_KEYRING);
+	if (key < 0)
+		return errno == EBADMSG;
+
+	syscall(__NR_keyctl, KEYCTL_INVALIDATE, key);
+	return false;
+}
+
+static bool pkcs8_key_parser_precheck(const void *data)
+{
+	static int supported = -1;
+
+	/*
+	 * Built-in parsers need not appear in sysfs.  Check both keys so
+	 * that a single bad fixture still fails the tests.
+	 */
+	if (supported < 0)
+		supported = !access("/sys/module/pkcs8_key_parser", F_OK) ||
+			!pkcs8_rejected(CERTDIR "cert-server-key-pkcs8.pem") ||
+			!pkcs8_rejected(CERTDIR "cert-client-key-pkcs8.pem");
+
+	return supported;
 }
 
 static void destroy_cert(void *cert)
