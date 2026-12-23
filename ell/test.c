@@ -157,7 +157,7 @@ static void show_tests(void)
 	test_count = 0;
 }
 
-static void print_result(struct test *test, bool success)
+static bool test_result(struct test *test, bool success)
 {
 	bool failure_expected = test->flags & L_TEST_FLAG_FAILURE_EXPECTED;
 	bool allow_failure = test->flags & L_TEST_FLAG_ALLOW_FAILURE;
@@ -183,16 +183,21 @@ static void print_result(struct test *test, bool success)
 		comment = " little-endian-only";
 	}
 
-	if (expensive_comp && !success) {
+	if (!run_all && expensive_comp && !success) {
 		success = true;
 		mark_skip = true;
 		comment = " expensive-computation";
 	}
 
+	if (!tap_enable)
+		return success;
+
 	printf("%sok %u - %s%s%s%s\n",
 			success ? "" : "not ", test->num, test->name,
 			(mark_skip || comment) ? " #" : "",
 			mark_skip ? " SKIP" : "", comment ? comment : "");
+
+	return success;
 }
 
 static void test_setup(struct test *test)
@@ -314,7 +319,7 @@ static void test_teardown(struct test *test)
 	}
 }
 
-static void run_next_test(void *user_data)
+static void run_next_test(int *exit_status)
 {
 	struct test *test = test_head;
 	pid_t pid;
@@ -353,6 +358,7 @@ static void run_next_test(void *user_data)
 	pid = fork();
 	if (pid < 0) {
 		perror("Failed to fork new process");
+		*exit_status = EXIT_FAILURE;
 		testing_active = false;
 		return;
 	}
@@ -394,7 +400,7 @@ static void signal_handler(uint32_t signo, void *user_data)
 	}
 }
 
-static void sigchld_handler(void *user_data)
+static void sigchld_handler(int *exit_status)
 {
 	while (1) {
 		pid_t pid;
@@ -425,8 +431,8 @@ static void sigchld_handler(void *user_data)
 
 			test_pid = -1;
 
-			if (tap_enable)
-				print_result(test, success);
+			if (!test_result(test, success))
+				*exit_status = EXIT_FAILURE;
 
 			test_head = test->next;
 			free(test);
@@ -434,7 +440,7 @@ static void sigchld_handler(void *user_data)
 			if (!test_head)
 				test_tail = NULL;
 
-			run_next_test(NULL);
+			run_next_test(exit_status);
 		}
 	}
 }
@@ -483,7 +489,7 @@ LIB_EXPORT int l_test_run(void)
 	exit_status = EXIT_SUCCESS;
 	testing_active = true;
 
-	run_next_test(NULL);
+	run_next_test(&exit_status);
 
 	while (testing_active) {
 		struct pollfd fds[1];
@@ -514,10 +520,10 @@ LIB_EXPORT int l_test_run(void)
 			signal_handler(ssi.ssi_signo, NULL);
 			break;
 		case SIGCHLD:
-			sigchld_handler(NULL);
+			sigchld_handler(&exit_status);
 			break;
 		case SIGUSR1:
-			run_next_test(NULL);
+			run_next_test(&exit_status);
 			break;
 		}
 	}
