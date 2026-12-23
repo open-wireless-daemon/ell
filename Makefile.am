@@ -510,8 +510,8 @@ unit/cert-server.pem: unit/cert-server.csr unit/cert-ca.pem unit/gencerts.cnf
 			-extfile $(srcdir)/unit/gencerts.cnf \
 			-in $< -CA $(builddir)/unit/cert-ca.pem \
 			-CAkey $(builddir)/unit/cert-ca-key.pem \
-			-CAserial $(builddir)/unit/cert-ca.srl \
-			-CAcreateserial -sha256 -days 10000 -out $@ $($(AM_V_P)_redirect_openssl)
+			-set_serial 1 -sha256 -days 10000 \
+			-out $@ $($(AM_V_P)_redirect_openssl)
 
 unit/ec-cert-server.pem: unit/ec-cert-server.csr unit/ec-cert-ca.pem \
 				unit/gencerts.cnf
@@ -519,8 +519,7 @@ unit/ec-cert-server.pem: unit/ec-cert-server.csr unit/ec-cert-ca.pem \
 			-extfile $(srcdir)/unit/gencerts.cnf \
 			-in $< -CA $(builddir)/unit/ec-cert-ca.pem \
 			-CAkey $(builddir)/unit/ec-cert-ca-key.pem \
-			-CAserial $(builddir)/unit/cert-ca.srl \
-			-CAcreateserial -sha256 -days 10000 \
+			-set_serial 2 -sha256 -days 10000 \
 			-out $@ $($(AM_V_P)_redirect_openssl)
 
 unit/cert-server: unit/cert-server.pem unit/cert-ca.pem
@@ -589,8 +588,8 @@ unit/cert-client.pem: unit/cert-client.csr unit/cert-ca.pem unit/gencerts.cnf
 			-extfile $(srcdir)/unit/gencerts.cnf \
 			-in $< -CA $(builddir)/unit/cert-ca.pem \
 			-CAkey $(builddir)/unit/cert-ca-key.pem \
-			-CAserial $(builddir)/unit/cert-ca.srl \
-			-CAcreateserial -sha256 -days 10000 -out $@ $($(AM_V_P)_redirect_openssl)
+			-set_serial 3 -sha256 -days 10000 \
+			-out $@ $($(AM_V_P)_redirect_openssl)
 
 unit/cert-client: unit/cert-client.pem unit/cert-ca.pem
 	$(AM_V_GEN)openssl verify -CAfile $(builddir)/unit/cert-ca.pem $<
@@ -612,8 +611,8 @@ unit/cert-intca.pem: unit/cert-intca.csr unit/cert-ca.pem unit/gencerts.cnf
 			-extfile $(srcdir)/unit/gencerts.cnf \
 			-in $< -CA $(builddir)/unit/cert-ca.pem \
 			-CAkey $(builddir)/unit/cert-ca-key.pem \
-			-CAserial $(builddir)/unit/cert-ca.srl \
-			-CAcreateserial -sha256 -days 10000 -out $@ $($(AM_V_P)_redirect_openssl)
+			-set_serial 4 -sha256 -days 10000 \
+			-out $@ $($(AM_V_P)_redirect_openssl)
 
 unit/cert-intca: unit/cert-intca.pem unit/cert-ca.pem
 	$(AM_V_GEN)openssl verify -CAfile $(builddir)/unit/cert-ca.pem $<
@@ -635,8 +634,8 @@ unit/cert-entity-int.pem: unit/cert-entity-int.csr unit/cert-intca.pem unit/genc
 			-extfile $(srcdir)/unit/gencerts.cnf \
 			-in $< -CA $(builddir)/unit/cert-intca.pem \
 			-CAkey $(builddir)/unit/cert-intca-key.pem \
-			-CAserial $(builddir)/unit/cert-intca.srl \
-			-CAcreateserial -sha256 -days 10000 -out $@ $($(AM_V_P)_redirect_openssl)
+			-set_serial 5 -sha256 -days 10000 \
+			-out $@ $($(AM_V_P)_redirect_openssl)
 
 unit/cert-entity-int: unit/cert-entity-int.pem unit/cert-chain.pem
 	$(AM_V_GEN)openssl verify -CAfile $(builddir)/unit/cert-chain.pem $<
@@ -658,8 +657,8 @@ unit/cert-no-keyid.pem: unit/cert-no-keyid.csr unit/cert-ca2.pem unit/gencerts.c
 			-extfile $(srcdir)/unit/gencerts.cnf \
 			-in $< -CA $(builddir)/unit/cert-ca2.pem \
 			-CAkey $(builddir)/unit/cert-ca-key.pem \
-			-CAserial $(builddir)/unit/cert-ca2.srl \
-			-CAcreateserial -sha256 -days 10000 -out $@ $($(AM_V_P)_redirect_openssl)
+			-set_serial 6 -sha256 -days 10000 \
+			-out $@ $($(AM_V_P)_redirect_openssl)
 
 unit/cert-no-keyid: unit/cert-no-keyid.pem unit/cert-ca2.pem
 	$(AM_V_GEN)openssl verify -CAfile $(builddir)/unit/cert-ca2.pem $<
@@ -670,23 +669,23 @@ unit/cert-expired.csr: unit/cert-client-key-pkcs1.pem unit/gencerts.cnf
 			-subj '/O=Bar Example Organization/CN=Bar Example Organization/emailAddress=bar@mail.example' \
 			-key $< -out $@
 
-unit/cert-ca.cnf:
-	$(AM_V_GEN)echo -e '[example]\ndatabase=unit/cert-ca-index.txt\nserial=unit/cert-ca.srl\npolicy=dummy\n[dummy]' > $@
-
-unit/cert-expired.pem: unit/cert-expired.csr unit/cert-ca.pem unit/gencerts.cnf unit/cert-ca.cnf
-	$(AM_V_at)> unit/cert-ca-index.txt
+unit/cert-expired.pem: unit/cert-expired.csr unit/cert-ca.pem unit/gencerts.cnf
 	$(AM_V_at)$(MKDIR_P) unit/cert-ca-tmp
+	$(AM_V_at)> unit/cert-ca-tmp/index
+	$(AM_V_at)echo 07 > unit/cert-ca-tmp/serial
+	$(AM_V_at)printf '%s\n' '[example]' 'database=unit/cert-ca-tmp/index' \
+			'serial=unit/cert-ca-tmp/serial' 'policy=dummy' \
+			'[dummy]' > unit/cert-ca-tmp/ca.cnf
 	$(AM_V_GEN)openssl ca -batch \
-			-config $(builddir)/unit/cert-ca.cnf -name example \
+			-config $(builddir)/unit/cert-ca-tmp/ca.cnf -name example \
 			-cert $(builddir)/unit/cert-ca.pem \
 			-keyfile $(builddir)/unit/cert-ca-key.pem \
 			-outdir $(builddir)/unit/cert-ca-tmp \
-			-rand_serial -extensions cert_ext \
+			-extensions cert_ext \
 			-extfile $(srcdir)/unit/gencerts.cnf -md sha256 \
 			-startdate 000101120000Z -enddate 010101120000Z \
 			-preserveDN -notext -in $< -out $@ 2> /dev/null
-	$(AM_V_at)rm -r unit/cert-ca-tmp unit/cert-ca-index.txt \
-			unit/cert-ca.srl.old
+	$(AM_V_at)rm -r unit/cert-ca-tmp
 
 unit/cert-entity-pkcs12-nomac.p12: unit/cert-entity-int-key.pem unit/cert-entity-int.pem
 	$(AM_V_GEN)openssl pkcs12 -inkey $< -in $(builddir)/unit/cert-entity-int.pem -out $@ -export -passout pass:abc -nomac # default ciphers
@@ -733,9 +732,9 @@ endif
 
 clean-local:
 	-rm -f unit/ec-cert*.pem unit/ec-cert-*.csr unit/cert-*.crt \
-		unit/cert-*.pem unit/cert-*.csr unit/cert-*.srl \
-		unit/cert-entity-pkcs12-*.p12 unit/key-*.dat \
-		unit/cert-ca-index* unit/cert-ca.cnf
+		unit/cert-*.pem unit/cert-*.csr \
+		unit/cert-entity-pkcs12-*.p12 unit/key-*.dat
+	-rm -rf unit/cert-ca-tmp
 
 maintainer-clean-local:
 	-rm -rf build-aux

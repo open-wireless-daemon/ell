@@ -69,11 +69,9 @@ unit/test-minheap
 unit/test-notifylist
 unit/cert-*.pem
 unit/cert-*.csr
-unit/cert-*.srl
 unit/cert-*.crt
 unit/cert-*.p12
-unit/cert-ca.cnf
-unit/cert-ca-index*
+unit/cert-ca-tmp/
 unit/ec-cert-*.pem
 unit/ec-cert-*.csr
 unit/key-*.dat
