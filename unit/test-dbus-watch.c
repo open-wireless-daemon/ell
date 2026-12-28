@@ -11,6 +11,8 @@
 
 #include <stdlib.h>
 #include <assert.h>
+#include <unistd.h>
+#include <sys/socket.h>
 
 #include <ell/ell.h>
 #include "ell/dbus-private.h"
@@ -268,6 +270,82 @@ static void test_filter_tree(const void *test_data)
 			test.calls[4] == 1);
 }
 
+static ssize_t read_packet(int fd, void *buf, size_t size)
+{
+	ssize_t len;
+
+	/* Process any reply and let the client send its next request. */
+	l_main_iterate(0);
+	l_main_iterate(0);
+	len = recv(fd, buf, size, MSG_TRUNC);
+	assert(len > 0 && (size_t) len <= size);
+
+	return len;
+}
+
+static void auth_reply(int fd, const char *prefix, const char *reply)
+{
+	char buf[64];
+	ssize_t len;
+
+	len = read_packet(fd, buf, sizeof(buf) - 1);
+	buf[len] = '\0';
+	assert(l_str_has_prefix(buf, prefix));
+
+	if (!reply)
+		return;
+
+	len = strlen(reply);
+	assert(write(fd, reply, len) == len);
+}
+
+static void test_service_watch(const void *data)
+{
+	struct l_dbus_message *msg;
+	struct l_dbus *dbus;
+	const char *arg;
+	char buf[1024];
+	ssize_t len;
+	int fds[2];
+
+	assert(l_main_init());
+
+	/* Keep each client write in a separate packet. */
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, fds));
+	dbus = l_dbus_new_private(fds[0]);
+	assert(dbus);
+
+	assert(read(fds[1], buf, 1) == 1 && !buf[0]);
+	auth_reply(fds[1], "AUTH EXTERNAL ",
+				"OK 0123456789abcdef0123456789abcdef\r\n");
+	auth_reply(fds[1], "NEGOTIATE_UNIX_FD", "AGREE_UNIX_FD\r\n");
+	auth_reply(fds[1], "BEGIN", NULL);
+
+	assert(l_dbus_add_service_watch(dbus, "org.test", NULL, NULL,
+							NULL, NULL));
+
+	/* An owner can appear as soon as the bus handles GetNameOwner. */
+	len = read_packet(fds[1], buf, sizeof(buf));
+	msg = dbus_message_from_blob(buf, len, NULL, 0);
+	assert(msg);
+	assert(!strcmp(l_dbus_message_get_member(msg), "AddMatch"));
+	assert(l_dbus_message_get_arguments(msg, "s", &arg));
+	assert(strstr(arg, "member='NameOwnerChanged'"));
+	l_dbus_message_unref(msg);
+
+	len = read_packet(fds[1], buf, sizeof(buf));
+	msg = dbus_message_from_blob(buf, len, NULL, 0);
+	assert(msg);
+	assert(!strcmp(l_dbus_message_get_member(msg), "GetNameOwner"));
+	assert(l_dbus_message_get_arguments(msg, "s", &arg));
+	assert(!strcmp(arg, "org.test"));
+	l_dbus_message_unref(msg);
+
+	l_dbus_destroy(dbus);
+	close(fds[1]);
+	assert(l_main_exit());
+}
+
 int main(int argc, char *argv[])
 {
 	l_test_init(&argc, &argv);
@@ -275,6 +353,7 @@ int main(int argc, char *argv[])
 	l_test_add("_dbus_filter_rule_to_str", test_rule_to_str, NULL);
 
 	l_test_add("DBus filter tree", test_filter_tree, NULL);
+	l_test_add("DBus service watch order", test_service_watch, NULL);
 
 	return l_test_run();
 }
