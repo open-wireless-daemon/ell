@@ -905,9 +905,7 @@ static bool classic_get_name_owner(struct l_dbus *bus, const char *name)
 
 	l_dbus_message_set_arguments(req->message, "s", name);
 
-	send_message(bus, false, req->message, get_name_owner_reply_cb,
-			req, l_free);
-
+	/* Subscribe first so we can't miss a change after GetNameOwner. */
 	if (!bus->name_notify_enabled) {
 		static struct _dbus_filter_condition rule[] = {
 			{ L_DBUS_MATCH_TYPE,		"signal" },
@@ -927,6 +925,9 @@ static bool classic_get_name_owner(struct l_dbus *bus, const char *name)
 
 		bus->name_notify_enabled = true;
 	}
+
+	send_message(bus, false, req->message, get_name_owner_reply_cb,
+			req, l_free);
 
 	return true;
 }
