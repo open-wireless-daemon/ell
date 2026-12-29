@@ -838,7 +838,8 @@ LIB_EXPORT int l_netlink_message_append(struct l_netlink_message *message,
 	if (r < 0)
 		return r;
 
-	memcpy(dest, data, len);
+	if (len)
+		memcpy(dest, data, len);
 
 	return 0;
 }
@@ -870,6 +871,9 @@ LIB_EXPORT int l_netlink_message_appendv(struct l_netlink_message *message,
 		return r;
 
 	for (i = 0, len = 0; i < iov_len; i++, iov++) {
+		if (!iov->iov_len)
+			continue;
+
 		memcpy(dest + len, iov->iov_base, iov->iov_len);
 		len += iov->iov_len;
 	}
