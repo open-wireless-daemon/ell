@@ -153,8 +153,10 @@ static void cancel_pending_calls(struct l_dbus_proxy *proxy)
 	}
 }
 
-static void dbus_proxy_destroy(struct l_dbus_proxy *proxy)
+static void dbus_proxy_destroy(void *data)
 {
+	struct l_dbus_proxy *proxy = data;
+
 	if (unlikely(!proxy))
 		return;
 
@@ -583,8 +585,7 @@ static void service_disappeared_callback(struct l_dbus *dbus, void *user_data)
 	if (client->disconnect_cb)
 		client->disconnect_cb(client->dbus, client->disconnect_cb_data);
 
-	l_queue_clear(client->proxies,
-				(l_queue_destroy_func_t)dbus_proxy_destroy);
+	l_queue_clear(client->proxies, dbus_proxy_destroy);
 }
 
 LIB_EXPORT struct l_dbus_client *l_dbus_client_new(struct l_dbus *dbus,
@@ -640,8 +641,7 @@ LIB_EXPORT void l_dbus_client_destroy(struct l_dbus_client *client)
 	if (client->objects_call)
 		l_dbus_cancel(client->dbus, client->objects_call);
 
-	l_queue_destroy(client->proxies,
-				(l_queue_destroy_func_t)dbus_proxy_destroy);
+	l_queue_destroy(client->proxies, dbus_proxy_destroy);
 
 	l_free(client->service);
 	l_free(client);

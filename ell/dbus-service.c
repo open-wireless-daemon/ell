@@ -231,15 +231,22 @@ void _dbus_property_introspection(struct _dbus_property *info,
 void _dbus_interface_introspection(struct l_dbus_interface *interface,
 						struct l_string *buf)
 {
+	const struct l_queue_entry *entry;
+
 	l_string_append_printf(buf, "\t<interface name=\"%s\">\n",
 				interface->name);
 
-	l_queue_foreach(interface->methods,
-		(l_queue_foreach_func_t) _dbus_method_introspection, buf);
-	l_queue_foreach(interface->signals,
-		(l_queue_foreach_func_t) _dbus_signal_introspection, buf);
-	l_queue_foreach(interface->properties,
-		(l_queue_foreach_func_t) _dbus_property_introspection, buf);
+	for (entry = l_queue_get_entries(interface->methods); entry;
+							entry = entry->next)
+		_dbus_method_introspection(entry->data, buf);
+
+	for (entry = l_queue_get_entries(interface->signals); entry;
+							entry = entry->next)
+		_dbus_signal_introspection(entry->data, buf);
+
+	for (entry = l_queue_get_entries(interface->properties); entry;
+							entry = entry->next)
+		_dbus_property_introspection(entry->data, buf);
 
 	l_string_append(buf, "\t</interface>\n");
 }
@@ -489,8 +496,10 @@ struct _dbus_property *_dbus_interface_find_property(struct l_dbus_interface *i,
 	return l_queue_find(i->properties, match_property, (char *) property);
 }
 
-static void interface_instance_free(struct interface_instance *instance)
+static void interface_instance_free(void *data)
 {
+	struct interface_instance *instance = data;
+
 	if (instance->interface->instance_destroy)
 		instance->interface->instance_destroy(instance->user_data);
 
@@ -551,10 +560,9 @@ struct _dbus_object_tree *_dbus_object_tree_new()
 
 	tree = l_new(struct _dbus_object_tree, 1);
 
-	tree->interfaces = l_hashmap_new();
-	l_hashmap_set_hash_function(tree->interfaces, l_str_hash);
-	l_hashmap_set_compare_function(tree->interfaces,
-					(l_hashmap_compare_func_t)strcmp);
+	tree->interfaces = l_hashmap_string_new();
+	l_hashmap_set_key_copy_function(tree->interfaces, NULL);
+	l_hashmap_set_key_free_function(tree->interfaces, NULL);
 
 	tree->objects = l_hashmap_string_new();
 
@@ -588,8 +596,7 @@ static void subtree_free(struct object_node *node)
 		l_free(child);
 	}
 
-	l_queue_destroy(node->instances,
-			(l_queue_destroy_func_t) interface_instance_free);
+	l_queue_destroy(node->instances, interface_instance_free);
 
 	if (node->destroy)
 		node->destroy(node->user_data);
@@ -608,12 +615,16 @@ static void object_manager_free(void *data)
 	l_free(manager);
 }
 
+static void interface_destroy(void *data)
+{
+	_dbus_interface_free(data);
+}
+
 void _dbus_object_tree_free(struct _dbus_object_tree *tree)
 {
 	subtree_free(tree->root);
 
-	l_hashmap_destroy(tree->interfaces,
-			(l_hashmap_destroy_func_t) _dbus_interface_free);
+	l_hashmap_destroy(tree->interfaces, interface_destroy);
 	l_hashmap_destroy(tree->objects, NULL);
 
 	l_queue_destroy(tree->object_managers, object_manager_free);

@@ -871,11 +871,6 @@ static struct container *container_new(enum dbus_container_type type,
 	return ret;
 }
 
-static void container_free(struct container *container)
-{
-	l_free(container);
-}
-
 static inline size_t grow_body(struct dbus_builder *builder,
 					size_t len, unsigned int alignment)
 {
@@ -924,8 +919,7 @@ void _dbus1_builder_free(struct dbus_builder *builder)
 		return;
 
 	l_string_free(builder->signature);
-	l_queue_destroy(builder->containers,
-				(l_queue_destroy_func_t) container_free);
+	l_queue_destroy(builder->containers, l_free);
 	l_free(builder->body);
 
 	l_free(builder);
@@ -1083,7 +1077,7 @@ static bool leave_struct_dict_common(struct dbus_builder *builder,
 	else if (parent->type != DBUS_CONTAINER_TYPE_ARRAY)
 		parent->sigindex += strlen(container->signature) + 2;
 
-	container_free(container);
+	l_free(container);
 
 	return true;
 }
@@ -1151,7 +1145,7 @@ bool _dbus1_builder_leave_variant(struct dbus_builder *builder)
 	else if (parent->type != DBUS_CONTAINER_TYPE_ARRAY)
 		parent->sigindex += 1;
 
-	container_free(container);
+	l_free(container);
 
 	return true;
 }
@@ -1235,7 +1229,7 @@ bool _dbus1_builder_leave_array(struct dbus_builder *builder)
 	l_put_u32(builder->body_pos - array_start,
 			builder->body + container->start);
 
-	container_free(container);
+	l_free(container);
 
 	return true;
 }
@@ -1262,7 +1256,7 @@ bool _dbus1_builder_rewind(struct dbus_builder *builder)
 
 	while ((container = l_queue_peek_head(builder->containers)) !=
 				builder->mark.container) {
-		container_free(container);
+		l_free(container);
 		l_queue_pop_head(builder->containers);
 	}
 

@@ -822,8 +822,10 @@ static struct container *container_new(enum dbus_container_type type,
 	return ret;
 }
 
-static void container_free(struct container *container)
+static void container_free(void *data)
 {
+	struct container *container = data;
+
 	l_free(container->offsets);
 	l_free(container);
 }
@@ -901,8 +903,7 @@ void _gvariant_builder_free(struct dbus_builder *builder)
 		return;
 
 	l_string_free(builder->signature);
-	l_queue_destroy(builder->containers,
-				(l_queue_destroy_func_t) container_free);
+	l_queue_destroy(builder->containers, container_free);
 	l_free(builder->body);
 
 	l_free(builder);
