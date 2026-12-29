@@ -447,6 +447,47 @@ static void build_libnl_nested(const void *data)
 	l_genl_msg_unref(msg);
 }
 
+static void test_flag_attr(const void *data)
+{
+	struct l_genl_msg *msg = l_genl_msg_new(1);
+	struct l_genl_attr attr;
+	uint16_t type, len;
+
+	assert(msg);
+	assert(l_genl_msg_append_attr(msg, 1, 0, NULL));
+	assert(l_genl_attr_init(&attr, msg));
+	assert(l_genl_attr_next(&attr, &type, &len, NULL));
+	assert(type == 1 && len == 0);
+	assert(!l_genl_attr_next(&attr, NULL, NULL, NULL));
+
+	l_genl_msg_unref(msg);
+}
+
+static void test_empty_iov(const void *data)
+{
+	struct l_genl_msg *msg = l_genl_msg_new(1);
+	struct l_genl_attr attr;
+	const struct iovec iov[] = {
+		{ .iov_base = NULL, .iov_len = 0 },
+		{ .iov_base = "abc", .iov_len = 3 },
+	};
+	uint16_t type, len;
+	const void *payload;
+
+	assert(msg);
+	assert(l_genl_msg_append_attrv(msg, 1, iov, 1));
+	assert(l_genl_msg_append_attrv(msg, 2, iov, L_ARRAY_SIZE(iov)));
+	assert(l_genl_attr_init(&attr, msg));
+	assert(l_genl_attr_next(&attr, &type, &len, NULL));
+	assert(type == 1 && len == 0);
+	assert(l_genl_attr_next(&attr, &type, &len, &payload));
+	assert(type == 2 && len == 3);
+	assert(!memcmp(payload, "abc", len));
+	assert(!l_genl_attr_next(&attr, NULL, NULL, NULL));
+
+	l_genl_msg_unref(msg);
+}
+
 static void test_append_attrv(const void *data)
 {
 	static const int num_blocks = 3;
@@ -522,6 +563,8 @@ int main(int argc, char *argv[])
 					build_libnl_nested,
 					L_TEST_FLAG_LITTLE_ENDIAN_ONLY);
 
+	l_test_add_func("Append flag attribute", test_flag_attr, 0);
+	l_test_add_func("Append empty iovec entries", test_empty_iov, 0);
 	l_test_add_func("Test l_genl_msg_append_attrv",
 					test_append_attrv, 0);
 
