@@ -104,6 +104,9 @@ LIB_EXPORT void *l_memdup(const void *mem, size_t size)
 {
 	void *ptr;
 
+	if (!size)
+		return NULL;
+
 	ptr = l_malloc(size);
 
 	memcpy(ptr, mem, size);

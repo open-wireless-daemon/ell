@@ -273,15 +273,15 @@ static inline void auto_free(void *a)
  * @type: type of structure
  * @count: amount of structures
  *
- * Returns: pointer to allocated memory
+ * Returns: pointer to allocated memory, or NULL if @count is zero
  **/
 #define l_new(type, count)			\
 	(type *) (__extension__ ({		\
 		size_t __n = (size_t) (count);	\
-		size_t __s = sizeof(type);	\
-		void *__p;			\
-		__p = l_malloc(__n * __s);	\
-		memset(__p, 0, __n * __s);	\
+		size_t __s = __n * sizeof(type); \
+		void *__p = l_malloc(__s);	\
+		if (__s)			\
+			memset(__p, 0, __s);	\
 		__p;				\
 	}))
 
