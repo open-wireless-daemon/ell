@@ -979,6 +979,11 @@ LIB_EXPORT struct l_dhcp_server *l_dhcp_server_new(int ifindex)
 	return server;
 }
 
+static void lease_destroy(void *data)
+{
+	_dhcp_lease_free(data);
+}
+
 LIB_EXPORT void l_dhcp_server_destroy(struct l_dhcp_server *server)
 {
 	if (unlikely(!server))
@@ -992,10 +997,8 @@ LIB_EXPORT void l_dhcp_server_destroy(struct l_dhcp_server *server)
 	_dhcp_transport_free(server->transport);
 	l_free(server->ifname);
 
-	l_queue_destroy(server->lease_list,
-				(l_queue_destroy_func_t) _dhcp_lease_free);
-	l_queue_destroy(server->expired_list,
-				(l_queue_destroy_func_t) _dhcp_lease_free);
+	l_queue_destroy(server->lease_list, lease_destroy);
+	l_queue_destroy(server->expired_list, lease_destroy);
 
 	if (server->dns_list)
 		l_free(server->dns_list);
