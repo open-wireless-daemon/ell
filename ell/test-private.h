@@ -11,4 +11,6 @@
 typedef void (*start_dbus_cb_t) (void *user_data);
 
 pid_t start_dbus(const char *address, start_dbus_cb_t cb, void *user_data,
-							bool enable_debug);
+			bool enable_debug, struct l_dbus **out_controller);
+
+struct l_dbus *test_dbus_new_default(enum l_dbus_bus bus);

@@ -28,6 +28,7 @@
 #include "main.h"
 #include "idle.h"
 #include "signal.h"
+#include "dbus.h"
 #include "test-private.h"
 #include "test.h"
 #include "private.h"
@@ -63,6 +64,8 @@ struct test {
 	/* internal execution variables */
 	bool use_main;
 	const char *dbus_address;
+	struct l_dbus *dbus_controller;
+	struct l_dbus *dbus_client;
 	pid_t dbus_pid;
 	struct l_signal *sigchld;
 };
@@ -260,6 +263,15 @@ static void test_sigchld(void *user_data)
 	}
 }
 
+/* Keep the connection alive until the last callback has returned. */
+struct l_dbus *test_dbus_new_default(enum l_dbus_bus bus)
+{
+	assert(test_head->use_main && !test_head->dbus_client);
+
+	test_head->dbus_client = l_dbus_new_default(bus);
+	return test_head->dbus_client;
+}
+
 static void dbus_ready(void *user_data)
 {
 	struct test *test = user_data;
@@ -284,8 +296,8 @@ static void main_ready(void *user_data)
 		test->sigchld = l_signal_create(SIGCHLD,
 						test_sigchld, test, NULL);
 
-		test->dbus_pid = start_dbus(test->dbus_address,
-						dbus_ready, test, debug_enable);
+		test->dbus_pid = start_dbus(test->dbus_address, dbus_ready,
+				test, debug_enable, &test->dbus_controller);
 		assert(test->dbus_pid > 0);
 	} else {
 		dbus_ready(test);
@@ -309,13 +321,18 @@ static void test_function(struct test *test)
 static void test_teardown(struct test *test)
 {
 	if (test->use_main) {
-		bool result = l_main_exit();
-		assert(result);
+		bool result;
+
+		l_dbus_destroy(test->dbus_client);
+		l_dbus_destroy(test->dbus_controller);
 
 		if (test->dbus_pid > 0)
 			kill(test->dbus_pid, SIGKILL);
 
 		l_signal_remove(test->sigchld);
+
+		result = l_main_exit();
+		assert(result);
 	}
 }
 

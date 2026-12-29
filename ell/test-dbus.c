@@ -24,8 +24,8 @@
 #include "log.h"
 #include "util.h"
 #include "idle.h"
-#include "test-private.h"
 #include "dbus.h"
+#include "test-private.h"
 
 static void do_debug(const char *str, void *user_data)
 {
@@ -221,7 +221,7 @@ static void add_listener(struct l_dbus *dbus, int fd, const char *type,
 }
 
 pid_t start_dbus(const char *address, start_dbus_cb_t cb, void *user_data,
-							bool enable_debug)
+			bool enable_debug, struct l_dbus **out_controller)
 {
 	struct cb_data *cbd;
 	struct l_dbus *ctl_dbus;
@@ -281,5 +281,6 @@ pid_t start_dbus(const char *address, start_dbus_cb_t cb, void *user_data,
 
 	close(bus_fd);
 
+	*out_controller = ctl_dbus;
 	return pid;
 }
