@@ -234,6 +234,16 @@ static void netconfig_defer_removed(struct l_netconfig *nc)
 	nc->routes.removed = l_queue_new();
 }
 
+static void address_destroy(void *data)
+{
+	l_rtnl_address_free(data);
+}
+
+static void route_destroy(void *data)
+{
+	l_rtnl_route_free(data);
+}
+
 static void netconfig_update_cleanup(struct l_netconfig *nc, uint8_t family)
 {
 	struct netconfig_removed *removed;
@@ -246,25 +256,15 @@ static void netconfig_update_cleanup(struct l_netconfig *nc, uint8_t family)
 
 	l_queue_clear(nc->addresses.added, NULL);
 	l_queue_clear(nc->addresses.updated, NULL);
-	l_queue_clear(nc->addresses.removed,
-			(l_queue_destroy_func_t) l_rtnl_address_free);
+	l_queue_clear(nc->addresses.removed, address_destroy);
 	l_queue_clear(nc->routes.added, NULL);
 	l_queue_clear(nc->routes.updated, NULL);
-	l_queue_clear(nc->routes.removed,
-			(l_queue_destroy_func_t) l_rtnl_route_free);
+	l_queue_clear(nc->routes.removed, route_destroy);
 
 	while ((removed = nc->removed_cleanup)) {
-		void *entry;
-
 		nc->removed_cleanup = removed->next;
-		while ((entry = l_queue_pop_head(removed->addresses)))
-			l_rtnl_address_free(entry);
-
-		while ((entry = l_queue_pop_head(removed->routes)))
-			l_rtnl_route_free(entry);
-
-		l_queue_destroy(removed->addresses, NULL);
-		l_queue_destroy(removed->routes, NULL);
+		l_queue_destroy(removed->addresses, address_destroy);
+		l_queue_destroy(removed->routes, route_destroy);
 		l_free(removed);
 	}
 }
@@ -2312,10 +2312,8 @@ LIB_EXPORT void l_netconfig_stop(struct l_netconfig *netconfig)
 	l_queue_clear(netconfig->addresses.updated, NULL);
 	l_queue_clear(netconfig->routes.added, NULL);
 	l_queue_clear(netconfig->routes.updated, NULL);
-	l_queue_clear(netconfig->addresses.current,
-			(l_queue_destroy_func_t) l_rtnl_address_free);
-	l_queue_clear(netconfig->routes.current,
-			(l_queue_destroy_func_t) l_rtnl_route_free);
+	l_queue_clear(netconfig->addresses.current, address_destroy);
+	l_queue_clear(netconfig->routes.current, route_destroy);
 	l_queue_clear(netconfig->icmp_route_data, l_free);
 	l_queue_clear(netconfig->slaac_dnses, l_free);
 	l_queue_clear(netconfig->slaac_domains, l_free);
