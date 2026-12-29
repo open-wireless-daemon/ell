@@ -250,7 +250,7 @@ static void option_append_bytes(struct dhcp6_message_builder *builder,
 
 	l_put_be16(type, p);
 	l_put_be16(len, p + 2);
-	memcpy(p + OPTION_HEADER_LEN, bytes, len);
+	l_memcpy(p + OPTION_HEADER_LEN, bytes, len);
 }
 
 static struct dhcp6_message_builder *dhcp6_message_builder_new(
