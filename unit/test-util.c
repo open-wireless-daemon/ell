@@ -358,6 +358,12 @@ static void test_roundup_pow_of_two(const void *test_data)
 	}
 }
 
+static void test_empty_allocations(const void *test_data)
+{
+	assert(!l_new(uint32_t, 0));
+	assert(!l_memdup(NULL, 0));
+}
+
 static void test_l_memcpy(const void *test_data)
 {
 	static const uint8_t src[] = { 0x00, 0xff, 0xff, 0xff };
@@ -373,6 +379,8 @@ static void test_l_memcpy(const void *test_data)
 int main(int argc, char *argv[])
 {
 	l_test_init(&argc, &argv);
+
+	l_test_add("Empty allocations", test_empty_allocations, NULL);
 
 	l_test_add("l_util_oidstring/1", test_oidstring, &oid_test1);
 	l_test_add("l_util_oidstring/2", test_oidstring, &oid_test2);
