@@ -12,6 +12,7 @@
 #include <assert.h>
 
 #include <ell/ell.h>
+#include "ell/test-private.h"
 
 #define TEST_BUS_ADDRESS_UNIX "unix:path=/tmp/ell-test-bus"
 #define TEST_BUS_ADDRESS_TCP "tcp:host=127.0.0.1,port=14046"
@@ -142,7 +143,7 @@ static void test_unix_dbus(const void *data)
 	match_cb_called = false;
 	req_name_cb_called = false;
 
-	dbus = l_dbus_new_default(L_DBUS_SYSTEM_BUS);
+	dbus = test_dbus_new_default(L_DBUS_SYSTEM_BUS);
 	assert(dbus);
 
 	l_dbus_set_debug(dbus, do_debug, "[DBUS] ", NULL);

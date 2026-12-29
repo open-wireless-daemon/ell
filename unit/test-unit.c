@@ -12,6 +12,7 @@
 #include <assert.h>
 
 #include <ell/ell.h>
+#include "ell/test-private.h"
 
 static void test_add(const void *data)
 {
@@ -49,7 +50,7 @@ static void test_dbus_system_bus(const void *data)
 {
 	struct l_dbus *dbus;
 
-	dbus = l_dbus_new_default(L_DBUS_SYSTEM_BUS);
+	dbus = test_dbus_new_default(L_DBUS_SYSTEM_BUS);
 	assert(dbus);
 
 	l_dbus_set_ready_handler(dbus, ready_callback, NULL, NULL);
@@ -60,7 +61,7 @@ static void test_dbus_session_bus(const void *data)
 {
 	struct l_dbus *dbus;
 
-	dbus = l_dbus_new_default(L_DBUS_SESSION_BUS);
+	dbus = test_dbus_new_default(L_DBUS_SESSION_BUS);
 	assert(dbus);
 
 	l_dbus_set_ready_handler(dbus, ready_callback, NULL, NULL);

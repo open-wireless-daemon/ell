@@ -20,6 +20,7 @@
 
 #include <ell/ell.h>
 #include "ell/dbus-private.h"
+#include "ell/test-private.h"
 
 static void do_debug(const char *str, void *user_data)
 {
@@ -157,7 +158,7 @@ static void test_fd_passing_1(const void *data)
 	struct l_dbus *dbus;
 	bool result;
 
-	dbus = l_dbus_new_default(L_DBUS_SYSTEM_BUS);
+	dbus = test_dbus_new_default(L_DBUS_SYSTEM_BUS);
 	assert(dbus);
 
 	l_dbus_set_debug(dbus, do_debug, "[DBUS] ", NULL);

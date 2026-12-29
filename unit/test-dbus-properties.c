@@ -17,6 +17,7 @@
 
 #include <ell/ell.h>
 #include "ell/dbus-private.h"
+#include "ell/test-private.h"
 
 #define ROOT_PATH "/ell/test"
 
@@ -821,7 +822,7 @@ static void test_object_manager_signals(const void *data)
 
 static void setup_bus(void)
 {
-	dbus = l_dbus_new_default(L_DBUS_SYSTEM_BUS);
+	dbus = test_dbus_new_default(L_DBUS_SYSTEM_BUS);
 	assert(dbus);
 
 	l_dbus_set_debug(dbus, do_debug, "[DBUS] ", NULL);
