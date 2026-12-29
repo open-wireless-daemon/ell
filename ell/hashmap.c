@@ -155,6 +155,16 @@ LIB_EXPORT unsigned int l_str_hash(const void *p)
 	return hash_superfast((const uint8_t *)s, len);
 }
 
+static int string_compare_func(const void *a, const void *b)
+{
+	return strcmp(a, b);
+}
+
+static void *string_key_new(const void *key)
+{
+	return l_strdup(key);
+}
+
 /**
  * l_hashmap_string_new:
  *
@@ -175,8 +185,8 @@ LIB_EXPORT struct l_hashmap *l_hashmap_string_new(void)
 	hashmap = l_new(struct l_hashmap, 1);
 
 	hashmap->hash_func = l_str_hash;
-	hashmap->compare_func = (l_hashmap_compare_func_t) strcmp;
-	hashmap->key_new_func = (l_hashmap_key_new_func_t) l_strdup;
+	hashmap->compare_func = string_compare_func;
+	hashmap->key_new_func = string_key_new;
 	hashmap->key_free_func = l_free;
 	hashmap->entries = 0;
 
