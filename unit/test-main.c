@@ -177,6 +177,7 @@ static void test_sd_notify(const void *data)
 	exit_status = l_main_run_with_signal(signal_handler, NULL);
 	assert(exit_status == EXIT_SUCCESS);
 
+	l_timeout_remove(timeout_quit);
 	assert(l_main_exit());
 
 	assert(recv(fd, buf, sizeof(buf), MSG_TRUNC) == 7);

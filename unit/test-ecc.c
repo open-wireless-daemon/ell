@@ -454,6 +454,8 @@ static void keypair_test(const void *arg)
 
 	l_free(str);
 	l_free(buf);
+	l_ecc_point_free(public_key);
+	l_ecc_scalar_free(private_key);
 }
 
 static const struct ecc_keypair keypair_p192 = {

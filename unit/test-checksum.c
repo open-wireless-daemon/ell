@@ -897,6 +897,7 @@ static void test_hmac_sha(const void *data)
 	assert(msg);
 
 	l_checksum_update(checksum, msg, msg_len);
+	l_free(msg);
 
 	l_checksum_get_digest(checksum, digest, digest_len);
 
@@ -1070,6 +1071,7 @@ static void test_cmac_aes(const void *data)
 		assert(msg);
 
 		l_checksum_update(checksum, msg, msg_len);
+		l_free(msg);
 	}
 
 	l_checksum_get_digest(checksum, digest, digest_len);
