@@ -294,7 +294,7 @@ static void test_certificates(const void *data)
 	assert(l_certchain_verify(chain, mixedcas, NULL));
 
 	l_certchain_free(chain);
-	l_queue_destroy(cacert, (l_queue_destroy_func_t) l_cert_free);
+	l_queue_destroy(cacert, cert_destroy);
 
 	cacert = l_pem_load_certificate_list(CERTDIR "cert-ca2.pem");
 	assert(cacert && !l_queue_isempty(cacert));
@@ -321,11 +321,11 @@ static void test_certificates(const void *data)
 
 	l_certchain_free(chain);
 	l_certchain_free(expiredchain);
-	l_queue_destroy(cacert, (l_queue_destroy_func_t) l_cert_free);
-	l_queue_destroy(wrongca, (l_queue_destroy_func_t) l_cert_free);
-	l_queue_destroy(wrongca2, (l_queue_destroy_func_t) l_cert_free);
-	l_queue_destroy(twocas, (l_queue_destroy_func_t) l_cert_free);
-	l_queue_destroy(mixedcas, (l_queue_destroy_func_t) l_cert_free);
+	l_queue_destroy(cacert, cert_destroy);
+	l_queue_destroy(wrongca, cert_destroy);
+	l_queue_destroy(wrongca2, cert_destroy);
+	l_queue_destroy(twocas, cert_destroy);
+	l_queue_destroy(mixedcas, cert_destroy);
 }
 
 static void test_ec_certificates(const void *data)
@@ -343,7 +343,7 @@ static void test_ec_certificates(const void *data)
 	assert(l_certchain_verify(chain, NULL, NULL));
 
 	l_certchain_free(chain);
-	l_queue_destroy(cacert, (l_queue_destroy_func_t) l_cert_free);
+	l_queue_destroy(cacert, cert_destroy);
 }
 
 struct tls_conn_test {
