@@ -960,7 +960,6 @@ static void test_aead(const void *data)
 	size_t encbuflen;
 	char *decbuf;
 	size_t decbuflen;
-	int r;
 	bool success;
 
 	size_t ptlen = 0;
@@ -1016,15 +1015,17 @@ static void test_aead(const void *data)
 	}
 	assert(success);
 
-	assert(memcmp(encbuf, ct, ctlen) == 0);
+	if (ctlen)
+		assert(memcmp(encbuf, ct, ctlen) == 0);
+
 	assert(memcmp(encbuf + ctlen, tag, taglen) == 0);
 
 	success = l_aead_cipher_decrypt(cipher, encbuf, encbuflen, aad, aadlen,
 					nonce, noncelen, decbuf, decbuflen);
 	assert (success);
 
-	r = memcmp(decbuf, pt, ptlen);
-	assert(!r);
+	if (ptlen)
+		assert(memcmp(decbuf, pt, ptlen) == 0);
 
 	l_aead_cipher_free(cipher);
 
