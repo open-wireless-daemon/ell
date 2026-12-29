@@ -3642,8 +3642,7 @@ LIB_EXPORT void l_tls_reset(struct l_tls *tls)
 LIB_EXPORT bool l_tls_set_cacert(struct l_tls *tls, struct l_queue *ca_certs)
 {
 	if (tls->ca_certs) {
-		l_queue_destroy(tls->ca_certs,
-				(l_queue_destroy_func_t) l_cert_free);
+		l_queue_destroy(tls->ca_certs, cert_destroy);
 		tls->ca_certs = NULL;
 	}
 

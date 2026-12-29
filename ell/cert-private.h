@@ -7,6 +7,11 @@
 
 struct asn1_oid;
 
+static inline void cert_destroy(void *data)
+{
+	l_cert_free(data);
+}
+
 struct l_certchain *certchain_new_from_leaf(struct l_cert *leaf);
 void certchain_link_issuer(struct l_certchain *chain, struct l_cert *ca);
 

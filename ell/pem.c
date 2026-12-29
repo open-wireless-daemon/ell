@@ -451,7 +451,7 @@ LIB_EXPORT struct l_queue *l_pem_load_certificate_list_from_data(
 	return list;
 
 error:
-	l_queue_destroy(list, (l_queue_destroy_func_t) l_cert_free);
+	l_queue_destroy(list, cert_destroy);
 	return NULL;
 }
 
