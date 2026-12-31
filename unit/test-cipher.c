@@ -12,6 +12,8 @@
 #include <assert.h>
 #include <alloca.h>
 #include <stdio.h>
+#include <unistd.h>
+#include <sys/uio.h>
 
 #include <ell/ell.h>
 
@@ -1196,6 +1198,102 @@ static void test_aead_nonce_len(const void *data)
 	}
 }
 
+/*
+ * More room for the output than the input fills.  The alarm ends the test
+ * if a call waits for more input.
+ */
+static bool spare_room_precheck(const void *data)
+{
+	return l_cipher_is_supported(L_CIPHER_AES_CBC);
+}
+
+static void test_spare_room(const void *data)
+{
+	static const uint8_t key[16];
+	static const uint8_t iv[16];
+	static const uint8_t pt[32] = "0123456789abcdef0123456789abcde";
+	uint8_t ct[sizeof(pt)];
+	uint8_t buf[64];
+	struct iovec in = { (void *) pt, sizeof(pt) };
+	struct iovec out[2] = { { buf, 16 }, { buf + 16, 48 } };
+	struct l_cipher *cipher;
+	unsigned int i;
+
+	alarm(10);
+
+	cipher = l_cipher_new(L_CIPHER_AES_CBC, key, sizeof(key));
+	assert(cipher);
+
+	assert(l_cipher_set_iv(cipher, iv, sizeof(iv)));
+	assert(l_cipher_encrypt(cipher, pt, ct, sizeof(pt)));
+
+	memset(buf, 0xaa, sizeof(buf));
+	assert(l_cipher_set_iv(cipher, iv, sizeof(iv)));
+	assert(l_cipher_encryptv(cipher, &in, 1, out, 2));
+	assert(!memcmp(buf, ct, sizeof(ct)));
+
+	for (i = sizeof(ct); i < sizeof(buf); i++)
+		assert(buf[i] == 0xaa);
+
+	in.iov_base = ct;
+	memset(buf, 0xaa, sizeof(buf));
+	assert(l_cipher_set_iv(cipher, iv, sizeof(iv)));
+	assert(l_cipher_decryptv(cipher, &in, 1, out, 2));
+	assert(!memcmp(buf, pt, sizeof(pt)));
+
+	for (i = sizeof(pt); i < sizeof(buf); i++)
+		assert(buf[i] == 0xaa);
+
+	l_cipher_free(cipher);
+	alarm(0);
+}
+
+static bool aead_spare_room_precheck(const void *data)
+{
+	return l_aead_cipher_is_supported(L_AEAD_CIPHER_AES_GCM);
+}
+
+static void test_aead_spare_room(const void *data)
+{
+	static const uint8_t key[16];
+	static const uint8_t nonce[12];
+	static const uint8_t ad[8];
+	static const uint8_t pt[16];
+	uint8_t ct[sizeof(pt) + 16];
+	uint8_t buf[sizeof(ct) + 1];
+	struct l_aead_cipher *cipher;
+	size_t ad_len;
+
+	alarm(10);
+
+	cipher = l_aead_cipher_new(L_AEAD_CIPHER_AES_GCM, key, sizeof(key), 16);
+	assert(cipher);
+
+	/* The output has to be filled, and the cipher stays usable */
+	for (ad_len = 0; ad_len <= sizeof(ad); ad_len += sizeof(ad)) {
+		assert(!l_aead_cipher_encrypt(cipher, pt, sizeof(pt),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						buf, sizeof(ct) + 1));
+		assert(l_aead_cipher_encrypt(cipher, pt, sizeof(pt),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						ct, sizeof(ct)));
+		assert(!l_aead_cipher_decrypt(cipher, ct, sizeof(ct),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						buf, sizeof(pt) + 1));
+		assert(l_aead_cipher_decrypt(cipher, ct, sizeof(ct),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						buf, sizeof(pt)));
+		assert(!memcmp(buf, pt, sizeof(pt)));
+	}
+
+	l_aead_cipher_free(cipher);
+	alarm(0);
+}
+
 /* https://en.wikipedia.org/wiki/RC4 */
 static const struct cipher_test arc4_test1 = {
 	.type		= L_CIPHER_ARC4,
@@ -1340,6 +1438,11 @@ int main(int argc, char *argv[])
 
 	l_test_add_func_precheck("aead nonce lengths", test_aead_nonce_len,
 					aead_nonce_len_precheck, 0);
+
+	l_test_add_func_precheck("cipher spare room", test_spare_room,
+					spare_room_precheck, 0);
+	l_test_add_func_precheck("aead spare room", test_aead_spare_room,
+					aead_spare_room_precheck, 0);
 
 	add_encrypt_test("ARC4/encrypt/test 1", &arc4_test1);
 	add_decrypt_test("ARC4/decrypt/test 1", &arc4_test1);
