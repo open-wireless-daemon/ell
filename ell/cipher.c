@@ -354,6 +354,11 @@ static ssize_t operate_cipher(int sk, __u32 operation,
 	if (result < 0)
 		return -errno;
 
+	/*
+	 * All of the input is queued by now.  With more room for the output
+	 * than the input fills, the kernel would go on to wait for the next
+	 * input, so tell it not to.
+	 */
 	if (ad_len) {
 		/*
 		 * When AEAD additional data is passed to sendmsg() for
@@ -373,7 +378,7 @@ static ssize_t operate_cipher(int sk, __u32 operation,
 		msg.msg_control = NULL;
 		msg.msg_controllen = 0;
 
-		result = recvmsg(sk, &msg, 0);
+		result = recvmsg(sk, &msg, MSG_DONTWAIT);
 
 		if (result >= (ssize_t) ad_len)
 			result -= ad_len;
@@ -388,9 +393,9 @@ static ssize_t operate_cipher(int sk, __u32 operation,
 		 * A read of zero bytes never reaches the cipher, so the tag
 		 * of an empty message would not be checked.
 		 */
-		result = read(sk, &spare, sizeof(spare));
+		result = recv(sk, &spare, sizeof(spare), MSG_DONTWAIT);
 	} else {
-		result = read(sk, out, out_len);
+		result = recv(sk, out, out_len, MSG_DONTWAIT);
 	}
 
 	if (result < 0)
@@ -431,7 +436,12 @@ static ssize_t operate_cipherv(int sk, __u32 operation,
 	if (result < 0)
 		return -errno;
 
-	result = readv(sk, out, out_cnt);
+	/* As in operate_cipher(), do not wait for more input than was sent */
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = (struct iovec *) out;
+	msg.msg_iovlen = out_cnt;
+
+	result = recvmsg(sk, &msg, MSG_DONTWAIT);
 
 	if (result < 0)
 		return -errno;
