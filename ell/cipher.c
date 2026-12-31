@@ -381,6 +381,14 @@ static ssize_t operate_cipher(int sk, __u32 operation,
 			result = 0;
 
 		l_free(iov[0].iov_base);
+	} else if (in_len && !out_len) {
+		uint8_t spare;
+
+		/*
+		 * A read of zero bytes never reaches the cipher, so the tag
+		 * of an empty message would not be checked.
+		 */
+		result = read(sk, &spare, sizeof(spare));
 	} else {
 		result = read(sk, out, out_len);
 	}
