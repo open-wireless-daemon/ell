@@ -1147,6 +1147,55 @@ static void test_aead_tag(const void *data)
 	l_free(key);
 }
 
+/*
+ * RFC 3610 gives CCM a nonce of 7 to 13 bytes, and GCM is taken here with
+ * one of 12.  Every other length is refused, also one that differs from a
+ * good length by 256.
+ */
+static bool aead_nonce_len_precheck(const void *data)
+{
+	return l_aead_cipher_is_supported(L_AEAD_CIPHER_AES_CCM) &&
+		l_aead_cipher_is_supported(L_AEAD_CIPHER_AES_GCM);
+}
+
+static void test_aead_nonce_len(const void *data)
+{
+	static const struct {
+		enum l_aead_cipher_type type;
+		size_t nonce_len;
+		bool valid;
+	} tests[] = {
+		{ L_AEAD_CIPHER_AES_CCM, 6, false },
+		{ L_AEAD_CIPHER_AES_CCM, 7, true },
+		{ L_AEAD_CIPHER_AES_CCM, 13, true },
+		{ L_AEAD_CIPHER_AES_CCM, 14, false },
+		{ L_AEAD_CIPHER_AES_CCM, 256 + 12, false },
+		{ L_AEAD_CIPHER_AES_GCM, 11, false },
+		{ L_AEAD_CIPHER_AES_GCM, 12, true },
+		{ L_AEAD_CIPHER_AES_GCM, 13, false },
+		{ L_AEAD_CIPHER_AES_GCM, 256 + 12, false },
+	};
+	static const uint8_t key[16];
+	static const uint8_t nonce[256 + 12];
+	static const uint8_t in[16];
+	uint8_t out[sizeof(in) + 16];
+	struct l_aead_cipher *cipher;
+	unsigned int i;
+	bool success;
+
+	for (i = 0; i < L_ARRAY_SIZE(tests); i++) {
+		cipher = l_aead_cipher_new(tests[i].type, key, sizeof(key), 16);
+		assert(cipher);
+
+		success = l_aead_cipher_encrypt(cipher, in, sizeof(in), NULL, 0,
+						nonce, tests[i].nonce_len,
+						out, sizeof(out));
+		assert(success == tests[i].valid);
+
+		l_aead_cipher_free(cipher);
+	}
+}
+
 /* https://en.wikipedia.org/wiki/RC4 */
 static const struct cipher_test arc4_test1 = {
 	.type		= L_CIPHER_ARC4,
@@ -1288,6 +1337,9 @@ int main(int argc, char *argv[])
 	add_aead_tag_test("aes_gcm wrong tag/test 6", &gcm_test6);
 	add_aead_tag_test("aes_gcm wrong tag/empty message",
 						&nist_gcm_aes128_empty);
+
+	l_test_add_func_precheck("aead nonce lengths", test_aead_nonce_len,
+					aead_nonce_len_precheck, 0);
 
 	add_encrypt_test("ARC4/encrypt/test 1", &arc4_test1);
 	add_decrypt_test("ARC4/decrypt/test 1", &arc4_test1);
