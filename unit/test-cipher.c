@@ -12,6 +12,8 @@
 #include <assert.h>
 #include <alloca.h>
 #include <stdio.h>
+#include <unistd.h>
+#include <sys/uio.h>
 
 #include <ell/ell.h>
 
@@ -1042,6 +1044,256 @@ static void test_aead(const void *data)
 	l_free(tag);
 }
 
+/*
+ * NIST CAVP, DVPT128.rsp and gcmDecrypt128.rsp: messages with neither
+ * payload nor associated data, each the first of its file
+ */
+static const struct aead_test_vector nist_ccm_aes128_empty = {
+	.type = L_AEAD_CIPHER_AES_CCM,
+	.key = "4ae701103c63deca5b5a3939d7d05992",
+	.nonce = "5a8aa485c316e9",
+	.tag = "02209f55",
+};
+
+static const struct aead_test_vector nist_gcm_aes128_empty = {
+	.type = L_AEAD_CIPHER_AES_GCM,
+	.key = "cf063a34d4a9a76c2c86787d3f96db71",
+	.nonce = "113b9785971864c83b01c787",
+	.tag = "72ac8493e3a5228b5d130a69d2510e42",
+};
+
+/*
+ * A message is refused once a bit of its tag is changed, and accepted
+ * with the tag as it was.  In an empty message with no associated data
+ * the tag is all there is to check.
+ */
+static void test_aead_tag(const void *data)
+{
+	const struct aead_test_vector *tv = data;
+	struct l_aead_cipher *cipher;
+	size_t keylen;
+	uint8_t *key = l_util_from_hexstring(tv->key, &keylen);
+	size_t noncelen;
+	uint8_t *nonce = l_util_from_hexstring(tv->nonce, &noncelen);
+	size_t taglen;
+	uint8_t *tag = l_util_from_hexstring(tv->tag, &taglen);
+	size_t aadlen = 0;
+	uint8_t *aad = NULL;
+	size_t ptlen = 0;
+	uint8_t *pt = NULL;
+	size_t ctlen = 0;
+	uint8_t *ct = NULL;
+	size_t inlen;
+	uint8_t *in;
+	uint8_t *out;
+	bool success;
+
+	assert(key);
+	assert(nonce);
+	assert(tag);
+
+	if (tv->aad) {
+		aad = l_util_from_hexstring(tv->aad, &aadlen);
+		assert(aad);
+	}
+
+	if (tv->plaintext) {
+		pt = l_util_from_hexstring(tv->plaintext, &ptlen);
+		assert(pt);
+	}
+
+	if (tv->ciphertext) {
+		ct = l_util_from_hexstring(tv->ciphertext, &ctlen);
+		assert(ct);
+	}
+
+	assert(ctlen == ptlen);
+
+	inlen = ctlen + taglen;
+	in = l_malloc(inlen);
+
+	if (ctlen)
+		memcpy(in, ct, ctlen);
+
+	memcpy(in + ctlen, tag, taglen);
+
+	/* The output may not be NULL, even with no plaintext to come */
+	out = l_malloc(ptlen + 1);
+
+	cipher = l_aead_cipher_new(tv->type, key, keylen, taglen);
+	assert(cipher);
+
+	in[inlen - 1] ^= 0x01;
+
+	success = l_aead_cipher_decrypt(cipher, in, inlen, aad, aadlen,
+					nonce, noncelen, out, ptlen);
+	assert(!success);
+
+	in[inlen - 1] ^= 0x01;
+
+	success = l_aead_cipher_decrypt(cipher, in, inlen, aad, aadlen,
+					nonce, noncelen, out, ptlen);
+	assert(success);
+
+	if (ptlen)
+		assert(!memcmp(out, pt, ptlen));
+
+	l_aead_cipher_free(cipher);
+	l_free(out);
+	l_free(in);
+	l_free(ct);
+	l_free(pt);
+	l_free(aad);
+	l_free(tag);
+	l_free(nonce);
+	l_free(key);
+}
+
+/*
+ * RFC 3610 gives CCM a nonce of 7 to 13 bytes, and GCM is taken here with
+ * one of 12.  Every other length is refused, also one that differs from a
+ * good length by 256.
+ */
+static bool aead_nonce_len_precheck(const void *data)
+{
+	return l_aead_cipher_is_supported(L_AEAD_CIPHER_AES_CCM) &&
+		l_aead_cipher_is_supported(L_AEAD_CIPHER_AES_GCM);
+}
+
+static void test_aead_nonce_len(const void *data)
+{
+	static const struct {
+		enum l_aead_cipher_type type;
+		size_t nonce_len;
+		bool valid;
+	} tests[] = {
+		{ L_AEAD_CIPHER_AES_CCM, 6, false },
+		{ L_AEAD_CIPHER_AES_CCM, 7, true },
+		{ L_AEAD_CIPHER_AES_CCM, 13, true },
+		{ L_AEAD_CIPHER_AES_CCM, 14, false },
+		{ L_AEAD_CIPHER_AES_CCM, 256 + 12, false },
+		{ L_AEAD_CIPHER_AES_GCM, 11, false },
+		{ L_AEAD_CIPHER_AES_GCM, 12, true },
+		{ L_AEAD_CIPHER_AES_GCM, 13, false },
+		{ L_AEAD_CIPHER_AES_GCM, 256 + 12, false },
+	};
+	static const uint8_t key[16];
+	static const uint8_t nonce[256 + 12];
+	static const uint8_t in[16];
+	uint8_t out[sizeof(in) + 16];
+	struct l_aead_cipher *cipher;
+	unsigned int i;
+	bool success;
+
+	for (i = 0; i < L_ARRAY_SIZE(tests); i++) {
+		cipher = l_aead_cipher_new(tests[i].type, key, sizeof(key), 16);
+		assert(cipher);
+
+		success = l_aead_cipher_encrypt(cipher, in, sizeof(in), NULL, 0,
+						nonce, tests[i].nonce_len,
+						out, sizeof(out));
+		assert(success == tests[i].valid);
+
+		l_aead_cipher_free(cipher);
+	}
+}
+
+/*
+ * More room for the output than the input fills.  The alarm ends the test
+ * if a call waits for more input.
+ */
+static bool spare_room_precheck(const void *data)
+{
+	return l_cipher_is_supported(L_CIPHER_AES_CBC);
+}
+
+static void test_spare_room(const void *data)
+{
+	static const uint8_t key[16];
+	static const uint8_t iv[16];
+	static const uint8_t pt[32] = "0123456789abcdef0123456789abcde";
+	uint8_t ct[sizeof(pt)];
+	uint8_t buf[64];
+	struct iovec in = { (void *) pt, sizeof(pt) };
+	struct iovec out[2] = { { buf, 16 }, { buf + 16, 48 } };
+	struct l_cipher *cipher;
+	unsigned int i;
+
+	alarm(10);
+
+	cipher = l_cipher_new(L_CIPHER_AES_CBC, key, sizeof(key));
+	assert(cipher);
+
+	assert(l_cipher_set_iv(cipher, iv, sizeof(iv)));
+	assert(l_cipher_encrypt(cipher, pt, ct, sizeof(pt)));
+
+	memset(buf, 0xaa, sizeof(buf));
+	assert(l_cipher_set_iv(cipher, iv, sizeof(iv)));
+	assert(l_cipher_encryptv(cipher, &in, 1, out, 2));
+	assert(!memcmp(buf, ct, sizeof(ct)));
+
+	for (i = sizeof(ct); i < sizeof(buf); i++)
+		assert(buf[i] == 0xaa);
+
+	in.iov_base = ct;
+	memset(buf, 0xaa, sizeof(buf));
+	assert(l_cipher_set_iv(cipher, iv, sizeof(iv)));
+	assert(l_cipher_decryptv(cipher, &in, 1, out, 2));
+	assert(!memcmp(buf, pt, sizeof(pt)));
+
+	for (i = sizeof(pt); i < sizeof(buf); i++)
+		assert(buf[i] == 0xaa);
+
+	l_cipher_free(cipher);
+	alarm(0);
+}
+
+static bool aead_spare_room_precheck(const void *data)
+{
+	return l_aead_cipher_is_supported(L_AEAD_CIPHER_AES_GCM);
+}
+
+static void test_aead_spare_room(const void *data)
+{
+	static const uint8_t key[16];
+	static const uint8_t nonce[12];
+	static const uint8_t ad[8];
+	static const uint8_t pt[16];
+	uint8_t ct[sizeof(pt) + 16];
+	uint8_t buf[sizeof(ct) + 1];
+	struct l_aead_cipher *cipher;
+	size_t ad_len;
+
+	alarm(10);
+
+	cipher = l_aead_cipher_new(L_AEAD_CIPHER_AES_GCM, key, sizeof(key), 16);
+	assert(cipher);
+
+	/* The output has to be filled, and the cipher stays usable */
+	for (ad_len = 0; ad_len <= sizeof(ad); ad_len += sizeof(ad)) {
+		assert(!l_aead_cipher_encrypt(cipher, pt, sizeof(pt),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						buf, sizeof(ct) + 1));
+		assert(l_aead_cipher_encrypt(cipher, pt, sizeof(pt),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						ct, sizeof(ct)));
+		assert(!l_aead_cipher_decrypt(cipher, ct, sizeof(ct),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						buf, sizeof(pt) + 1));
+		assert(l_aead_cipher_decrypt(cipher, ct, sizeof(ct),
+						ad, ad_len,
+						nonce, sizeof(nonce),
+						buf, sizeof(pt)));
+		assert(!memcmp(buf, pt, sizeof(pt)));
+	}
+
+	l_aead_cipher_free(cipher);
+	alarm(0);
+}
+
 /* https://en.wikipedia.org/wiki/RC4 */
 static const struct cipher_test arc4_test1 = {
 	.type		= L_CIPHER_ARC4,
@@ -1111,6 +1363,8 @@ static const struct cipher_test des_test2 = {
 
 #define add_aead_test(name, data) l_test_add_data_func_precheck(name, data, \
 					test_aead, aead_cipher_precheck, 0);
+#define add_aead_tag_test(name, data) l_test_add_data_func_precheck(name, \
+				data, test_aead_tag, aead_cipher_precheck, 0)
 
 int main(int argc, char *argv[])
 {
@@ -1172,6 +1426,23 @@ int main(int argc, char *argv[])
 	add_aead_test("NIST CCM-AES256 - Example #3", &nist_ccm_aes256_3);
 	add_aead_test("NIST CCM-AES256 - Example #4", &nist_ccm_aes256_4);
 	add_aead_test("NIST CCM-AES256 - Example #5", &nist_ccm_aes256_5);
+
+	add_aead_tag_test("aes_ccm wrong tag/long nonce", &ccm_long_nonce);
+	add_aead_tag_test("aes_ccm wrong tag/no AAD", &ccm_no_aad);
+	add_aead_tag_test("aes_ccm wrong tag/empty message",
+						&nist_ccm_aes128_empty);
+	add_aead_tag_test("aes_gcm wrong tag/test 1", &gcm_test1);
+	add_aead_tag_test("aes_gcm wrong tag/test 6", &gcm_test6);
+	add_aead_tag_test("aes_gcm wrong tag/empty message",
+						&nist_gcm_aes128_empty);
+
+	l_test_add_func_precheck("aead nonce lengths", test_aead_nonce_len,
+					aead_nonce_len_precheck, 0);
+
+	l_test_add_func_precheck("cipher spare room", test_spare_room,
+					spare_room_precheck, 0);
+	l_test_add_func_precheck("aead spare room", test_aead_spare_room,
+					aead_spare_room_precheck, 0);
 
 	add_encrypt_test("ARC4/encrypt/test 1", &arc4_test1);
 	add_decrypt_test("ARC4/decrypt/test 1", &arc4_test1);
