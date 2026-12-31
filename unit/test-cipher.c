@@ -1042,6 +1042,111 @@ static void test_aead(const void *data)
 	l_free(tag);
 }
 
+/*
+ * NIST CAVP, DVPT128.rsp and gcmDecrypt128.rsp: messages with neither
+ * payload nor associated data, each the first of its file
+ */
+static const struct aead_test_vector nist_ccm_aes128_empty = {
+	.type = L_AEAD_CIPHER_AES_CCM,
+	.key = "4ae701103c63deca5b5a3939d7d05992",
+	.nonce = "5a8aa485c316e9",
+	.tag = "02209f55",
+};
+
+static const struct aead_test_vector nist_gcm_aes128_empty = {
+	.type = L_AEAD_CIPHER_AES_GCM,
+	.key = "cf063a34d4a9a76c2c86787d3f96db71",
+	.nonce = "113b9785971864c83b01c787",
+	.tag = "72ac8493e3a5228b5d130a69d2510e42",
+};
+
+/*
+ * A message is refused once a bit of its tag is changed, and accepted
+ * with the tag as it was.  In an empty message with no associated data
+ * the tag is all there is to check.
+ */
+static void test_aead_tag(const void *data)
+{
+	const struct aead_test_vector *tv = data;
+	struct l_aead_cipher *cipher;
+	size_t keylen;
+	uint8_t *key = l_util_from_hexstring(tv->key, &keylen);
+	size_t noncelen;
+	uint8_t *nonce = l_util_from_hexstring(tv->nonce, &noncelen);
+	size_t taglen;
+	uint8_t *tag = l_util_from_hexstring(tv->tag, &taglen);
+	size_t aadlen = 0;
+	uint8_t *aad = NULL;
+	size_t ptlen = 0;
+	uint8_t *pt = NULL;
+	size_t ctlen = 0;
+	uint8_t *ct = NULL;
+	size_t inlen;
+	uint8_t *in;
+	uint8_t *out;
+	bool success;
+
+	assert(key);
+	assert(nonce);
+	assert(tag);
+
+	if (tv->aad) {
+		aad = l_util_from_hexstring(tv->aad, &aadlen);
+		assert(aad);
+	}
+
+	if (tv->plaintext) {
+		pt = l_util_from_hexstring(tv->plaintext, &ptlen);
+		assert(pt);
+	}
+
+	if (tv->ciphertext) {
+		ct = l_util_from_hexstring(tv->ciphertext, &ctlen);
+		assert(ct);
+	}
+
+	assert(ctlen == ptlen);
+
+	inlen = ctlen + taglen;
+	in = l_malloc(inlen);
+
+	if (ctlen)
+		memcpy(in, ct, ctlen);
+
+	memcpy(in + ctlen, tag, taglen);
+
+	/* The output may not be NULL, even with no plaintext to come */
+	out = l_malloc(ptlen + 1);
+
+	cipher = l_aead_cipher_new(tv->type, key, keylen, taglen);
+	assert(cipher);
+
+	in[inlen - 1] ^= 0x01;
+
+	success = l_aead_cipher_decrypt(cipher, in, inlen, aad, aadlen,
+					nonce, noncelen, out, ptlen);
+	assert(!success);
+
+	in[inlen - 1] ^= 0x01;
+
+	success = l_aead_cipher_decrypt(cipher, in, inlen, aad, aadlen,
+					nonce, noncelen, out, ptlen);
+	assert(success);
+
+	if (ptlen)
+		assert(!memcmp(out, pt, ptlen));
+
+	l_aead_cipher_free(cipher);
+	l_free(out);
+	l_free(in);
+	l_free(ct);
+	l_free(pt);
+	l_free(aad);
+	l_free(tag);
+	l_free(nonce);
+	l_free(key);
+}
+
 /* https://en.wikipedia.org/wiki/RC4 */
 static const struct cipher_test arc4_test1 = {
 	.type		= L_CIPHER_ARC4,
@@ -1111,6 +1216,8 @@ static const struct cipher_test des_test2 = {
 
 #define add_aead_test(name, data) l_test_add_data_func_precheck(name, data, \
 					test_aead, aead_cipher_precheck, 0);
+#define add_aead_tag_test(name, data) l_test_add_data_func_precheck(name, \
+				data, test_aead_tag, aead_cipher_precheck, 0)
 
 int main(int argc, char *argv[])
 {
@@ -1172,6 +1279,15 @@ int main(int argc, char *argv[])
 	add_aead_test("NIST CCM-AES256 - Example #3", &nist_ccm_aes256_3);
 	add_aead_test("NIST CCM-AES256 - Example #4", &nist_ccm_aes256_4);
 	add_aead_test("NIST CCM-AES256 - Example #5", &nist_ccm_aes256_5);
+
+	add_aead_tag_test("aes_ccm wrong tag/long nonce", &ccm_long_nonce);
+	add_aead_tag_test("aes_ccm wrong tag/no AAD", &ccm_no_aad);
+	add_aead_tag_test("aes_ccm wrong tag/empty message",
+						&nist_ccm_aes128_empty);
+	add_aead_tag_test("aes_gcm wrong tag/test 1", &gcm_test1);
+	add_aead_tag_test("aes_gcm wrong tag/test 6", &gcm_test6);
+	add_aead_tag_test("aes_gcm wrong tag/empty message",
+						&nist_gcm_aes128_empty);
 
 	add_encrypt_test("ARC4/encrypt/test 1", &arc4_test1);
 	add_decrypt_test("ARC4/decrypt/test 1", &arc4_test1);
