@@ -576,7 +576,7 @@ static size_t l_aead_cipher_get_ivlen(struct l_aead_cipher *cipher)
 }
 
 /* RFC3610 Section 2.3 */
-static ssize_t build_ccm_iv(const void *nonce, uint8_t nonce_len,
+static ssize_t build_ccm_iv(const void *nonce, size_t nonce_len,
 				uint8_t (*iv)[CCM_IV_SIZE])
 {
 	const size_t iv_overhead = 2;
